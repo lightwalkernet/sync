@@ -1,0 +1,202 @@
+<?php
+
+namespace Lightwalker\Sync\Concerns;
+
+use Closure;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Concerns\HasUlids;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Database\Query\Expression;
+use Lightwalker\Sync\Scopes\SyncableScope;
+use Lightwalker\Sync\SequenceCounter;
+use Lightwalker\Sync\SyncRegistry;
+use Lightwalker\Sync\SyncRole;
+use LogicException;
+
+/**
+ * Stamps every write made through the model instance: `save()`, `create()`, `update()`, `delete()`,
+ * `restore()`, `increment()` and their quiet variants.
+ *
+ * - Server role: the write and the next `sync_seq` from the counter share one transaction.
+ * - Client role: the row is marked `sync_dirty` and its `sync_rev` is bumped in the database,
+ *   unless the type is pull-only.
+ *
+ * Not stamped: query-builder writes (`Model::query()->update()`, `insert()`, `upsert()`, builder
+ * `delete()`, `DB::table()`). Use `updateSynced()` for batch updates. `forceDelete()` removes the
+ * row without a tombstone, so a client that already pulled it keeps its copy.
+ *
+ * Use this trait instead of `SoftDeletes` and `HasUlids`, never alongside them. Do not cast `sync_rev`.
+ *
+ * @mixin Model
+ */
+trait Syncable
+{
+    use HasUlids;
+    use SoftDeletes;
+
+    /**
+     * @throws LogicException when the model is not registered in `sync.models`
+     */
+    public static function bootSyncable(): void
+    {
+        if (! app(SyncRegistry::class)->has(static::class)) {
+            throw new LogicException('Model ['.static::class.'] uses Syncable but is not registered in sync.models.');
+        }
+
+        static::addGlobalScope(new SyncableScope);
+    }
+
+    public function initializeSyncable(): void
+    {
+        $this->mergeCasts([
+            'sync_seq' => 'integer',
+            'sync_dirty' => 'boolean',
+        ]);
+    }
+
+    /**
+     * @param  Builder<static>  $query
+     */
+    protected function performInsert(Builder $query)
+    {
+        return $this->writeSynced(fn (): bool => parent::performInsert($query));
+    }
+
+    /**
+     * @param  Builder<static>  $query
+     */
+    protected function performUpdate(Builder $query)
+    {
+        return $this->writeSynced(fn (): bool => parent::performUpdate($query));
+    }
+
+    /**
+     * Soft delete with the sync stamp in the same update. Mirrors `SoftDeletes::runSoftDelete()`,
+     * which writes through the query builder and so would not be stamped.
+     */
+    protected function runSoftDelete()
+    {
+        $this->writeSynced(function (array $stamped): void {
+            $query = $this->setKeysForSaveQuery($this->newModelQuery());
+
+            $time = $this->freshTimestamp();
+
+            $columns = [$this->getDeletedAtColumn() => $this->fromDateTime($time)];
+
+            $this->{$this->getDeletedAtColumn()} = $time;
+
+            if ($this->usesTimestamps() && ! is_null($this->getUpdatedAtColumn())) {
+                $this->{$this->getUpdatedAtColumn()} = $time;
+
+                $columns[$this->getUpdatedAtColumn()] = $this->fromDateTime($time);
+            }
+
+            $query->update([...$columns, ...$stamped]);
+
+            $this->syncOriginalAttributes([...array_keys($columns), ...array_keys($stamped)]);
+        });
+
+        $this->fireModelEvent('trashed', false);
+    }
+
+    protected function incrementOrDecrement($column, $amount, $extra, $method)
+    {
+        if (! $this->exists) {
+            return parent::incrementOrDecrement($column, $amount, $extra, $method);
+        }
+
+        return $this->writeSynced(fn (array $stamped) => tap(
+            parent::incrementOrDecrement($column, $amount, [...$extra, ...$stamped], $method),
+            fn () => $this->syncOriginalAttributes(array_keys($stamped)),
+        ));
+    }
+
+    protected function incrementOrDecrementEach(array $columns, array $extra, string $method)
+    {
+        if (! $this->exists) {
+            return parent::incrementOrDecrementEach($columns, $extra, $method);
+        }
+
+        return $this->writeSynced(fn (array $stamped) => tap(
+            parent::incrementOrDecrementEach($columns, [...$extra, ...$stamped], $method),
+            fn () => $this->syncOriginalAttributes(array_keys($stamped)),
+        ));
+    }
+
+    /**
+     * Stamp the model for its role, then run the row write.
+     *
+     * On the server the change number is reserved immediately before the write, in the same
+     * transaction. On the client `sync_rev` is incremented in SQL, so a stale instance can never
+     * write back a revision a push is waiting on.
+     *
+     * @template TResult
+     *
+     * @param  Closure(array<string, mixed>): TResult  $write  receives the stamped columns
+     * @return TResult
+     */
+    protected function writeSynced(Closure $write): mixed
+    {
+        $connection = $this->getConnection();
+
+        if (SyncRole::current()->isServer()) {
+            return $connection->transaction(fn () => $write($this->stampSyncColumns([
+                'sync_seq' => app(SequenceCounter::class)->reserve($connection),
+            ])));
+        }
+
+        if (app(SyncRegistry::class)->isPullOnly(static::class)) {
+            return $write([]);
+        }
+
+        $stamped = $this->stampSyncColumns([
+            'sync_dirty' => true,
+            'sync_rev' => $this->exists
+                ? $connection->raw($connection->getQueryGrammar()->wrap('sync_rev').' + 1')
+                : (int) $this->getAttribute('sync_rev') + 1,
+        ]);
+
+        try {
+            return $write($stamped);
+        } finally {
+            $this->refreshSyncRev();
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $columns
+     * @return array<string, mixed>
+     */
+    protected function stampSyncColumns(array $columns): array
+    {
+        foreach ($columns as $column => $value) {
+            $this->setAttribute($column, $value);
+        }
+
+        return $columns;
+    }
+
+    /**
+     * Replace an in-SQL `sync_rev` increment with the value the database now holds.
+     */
+    protected function refreshSyncRev(): void
+    {
+        if (! ($this->attributes['sync_rev'] ?? null) instanceof Expression) {
+            return;
+        }
+
+        $revision = (int) $this->newQueryWithoutScopes()
+            ->useWritePdo()
+            ->whereKey($this->getKey())
+            ->value('sync_rev');
+
+        $this->attributes['sync_rev'] = $revision;
+
+        if (array_key_exists('sync_rev', $this->changes)) {
+            $this->changes['sync_rev'] = $revision;
+        }
+
+        $this->syncOriginalAttribute('sync_rev');
+    }
+}
