@@ -1,6 +1,6 @@
 # Sync package spec
 
-Status: draft for review, Nov 2026. Place at `.ai/specs/sync.md` in the sync package repo.
+Status: draft for review, Nov 2026. Package `lightwalkernet/sync`, namespace `Lightwalker\Sync`. Lives at `.ai/rules/sync.md` in the sync package repo. ITP's `platform.md` links here.
 
 A small Laravel package that keeps a NativePHP app's local SQLite in sync with a server's MySQL. Universal: first used by ITP, designed so the Cura program can adopt it unchanged.
 
@@ -39,9 +39,24 @@ Server-role behaviour must run wherever server-side writes happen. If the web bu
 
 - `scope: user`: two-way, filtered by `user_id` on the server. The server sets `user_id` from the token and never trusts the client's value.
 - `scope: global`: pull-only, same for every user. Pulled at most every `pull_every` (ITP universals: daily; Cura ingredients: weekly).
-- `fields`: server-side allowlist of what a client may write. Anything else in a push is dropped.
+- `fields`: server-side allowlist of what a client may write. Anything else in a push is dropped. An empty list makes a `user` type pull-only: the client never marks its rows dirty, and a push for it is rejected.
+- `owner_key` (`user` scope only, default `user_id`): the column the server filters and stamps with the token's user. ITP's `users` type uses `id`, so a user pulls only their own row.
 
 Models use the `Syncable` trait (ULIDs, soft deletes, the hooks below).
+
+### Writes must go through the model
+
+`Syncable` stamps `sync_seq` (server) and `sync_dirty` / `sync_rev` (client) from Eloquent model events. Query-builder writes fire no model events: `DB::table()`, `Model::query()->update()`, `insert()`, `upsert()`, and `delete()` on a builder. They change the row without stamping it. On the server, a pull never sees that change. On the client, it is never pushed. Hosts must write synced tables through model instances.
+
+For batch writes, `Syncable` adds a builder method that stamps correctly:
+
+```php
+Itp::query()->where('user_id', $user->id)->updateSynced(['background_id' => $id]);
+```
+
+- **Server:** in one transaction, it locks the matching rows, reserves one number per row from the counter (`seq = seq + N`), and gives each row its own `sync_seq`, in `id` order. Rows never share a number, because pull pagination cuts between numbers.
+- **Client:** it sets `sync_dirty = true` and increments `sync_rev` on every matching row.
+- It fires no per-row model events. Anything that listens for `saved` must not rely on it.
 
 ## Schema
 
@@ -55,11 +70,26 @@ A Blueprint macro, `$table->syncable()`, adds to every synced table, identically
 | `sync_rev` unsigned int, default 0 | Client only: bumped on every local write. Lets a push acknowledgement tell whether the row changed again mid-push. |
 | `deleted_at` | Soft delete = tombstone that syncs. |
 
-Plus one server table, `sync_sequence`, holding a single atomic counter, and one client table, `sync_cursors` (model type → last `sync_seq` pulled, last pull time).
+Plus one server table, `sync_sequence`, holding a single atomic counter, and one client table, `sync_cursors` (model type → last `sync_seq` pulled, last pull time). The package ships both migrations. The host loads the one for its role.
 
 ## Why server change numbers, not timestamps
 
 Phone clocks are wrong often enough to matter. Ordering by client `updated_at` silently loses writes. Instead, the server gives every accepted write the next number from one counter, inside the write's transaction. Pulls ask for "everything with `sync_seq` greater than my cursor", which can't skip or double-count regardless of anyone's clock. `updated_at` stays as ordinary data.
+
+### How the counter is taken
+
+The number comes from an update on the counter row inside the write's own transaction, not from a separate query or an auto-increment:
+
+```sql
+UPDATE sync_sequence SET seq = seq + 1;   -- then read seq back in the same transaction
+```
+
+The `UPDATE` takes a row lock on the counter. That lock is held until the write's transaction **commits**. A second synced write blocks on the counter until the first commits, and only then gets the next number.
+
+- Numbers are therefore **committed in order**. Whenever a pull can see row N, every row numbered below N is already committed. A pull with `sync_seq > cursor` can't read 7, advance its cursor to 7, and miss a 6 that commits a moment later. An auto-increment or a `SELECT MAX()` can't guarantee this.
+- The cost is that all synced writes on the server are serialized on one row. That's fine at ITP's volume (a person's own writes, plus generation results).
+- Take the number as the **last statement before commit**, to keep the lock short. Never make an HTTP call or do slow work inside a synced write transaction.
+- On SQLite (tests, any server-role SQLite host) writes are already serialized by the database lock, and the same code is correct.
 
 ## Push (client → server)
 
@@ -75,7 +105,7 @@ Phone clocks are wrong often enough to matter. Ordering by client `updated_at` s
 
 1. `GET /sync/pull?type=itps&after={cursor}&limit=200`.
 2. Server returns rows with `sync_seq > cursor`, ordered by `sync_seq` (user-scoped: the user's rows only; tombstones included), plus `next_cursor` and `has_more`.
-3. Client applies each row in a transaction. Upsert, or soft-delete for tombstones. **Skip any row that is locally dirty**: the local change will be pushed and win.
+3. Client applies each row in a transaction. Upsert, or soft-delete for tombstones. **Skip any row that is locally dirty**: the local change will be pushed and win. Ignore columns the local table doesn't have: an older app version on an older schema must still apply pulls from a newer server.
 4. Advance the cursor only after the page is committed. Loop while `has_more`.
 5. Fire `SyncRecordPulled` (type, model, wasDeleted) after commit, for app-side work like audio downloads.
 
@@ -124,5 +154,5 @@ One run at a time, using a cache lock. Failures back off and retry. Sync never b
 
 ## Open questions
 
-- Package name and namespace.
+- Fit with the Cura program. Cura's `platform.md` currently specifies its own engine (`app/Sync/`, UUID keys, an outbox, last-write-wins on `updated_at`). Adopting this package there means agreeing on string-key type (ULID vs UUID) and replacing `updated_at` ordering with server change numbers.
 - Whether the Cura program needs anything beyond `user` and `global` scopes (e.g. data shared between a practitioner and a client). If so, design the scope as a pluggable query hook now.
