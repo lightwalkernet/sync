@@ -13,7 +13,9 @@ return new class extends Migration
     {
         Schema::create('notes', function (Blueprint $table) {
             $table->syncable();
+            $table->string('user_id')->nullable()->index();
             $table->string('title');
+            $table->boolean('flagged')->default(false);
             $table->text('body')->nullable();
             $table->unsignedInteger('plays')->default(0);
             $table->timestamps();

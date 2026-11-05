@@ -47,6 +47,21 @@ trait Syncable
         static::addGlobalScope(new SyncableScope);
     }
 
+    /**
+     * Decide what a pushed record writes over the server's row. The default is last write wins:
+     * every allowlisted field as the client sent it. Override to merge instead.
+     *
+     * Values are raw column values. Whatever this returns is filtered to the allowlist again.
+     *
+     * @param  array<string, mixed>  $incoming  the pushed values, already filtered to the allowlist
+     * @param  static|null  $existing  the server's row, or null for a new record
+     * @return array<string, mixed>
+     */
+    public static function resolveSyncConflict(array $incoming, ?Model $existing): array
+    {
+        return $incoming;
+    }
+
     public function initializeSyncable(): void
     {
         $this->mergeCasts([
