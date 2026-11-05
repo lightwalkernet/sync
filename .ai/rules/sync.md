@@ -95,16 +95,20 @@ The `UPDATE` takes a row lock on the counter. That lock is held until the write'
 
 1. Select dirty rows per user-scoped type, in batches (default 100), oldest first. Remember each row's `sync_rev`.
 2. `POST /sync/push` with `{type, records: [{id, ...fields, deleted}]}`.
-3. Server, per record, in a transaction: upsert by `id` within the user's scope (restore or soft-delete as needed), keep only allowlisted fields, stamp the next `sync_seq`. Respond with `{id, sync_seq}` per record.
+3. Server, per record, in a transaction: upsert by `id` within the user's scope (restore or soft-delete as needed), keep only allowlisted fields, stamp the next `sync_seq`. The owner key always comes from the token, even if it is allowlisted. Respond with `{id, sync_seq}` per record.
+   - A record whose `id` belongs to another user's row is **rejected** (`rejected: [{id, reason: "not_found"}]`), the same answer a probe for a missing id would get. The client keeps it dirty and fires `SyncRecordRejected`.
 4. Client, per acknowledged record: store `sync_seq`; clear `sync_dirty` **only if** `sync_rev` still equals the remembered value. Otherwise it changed during the push and stays dirty for the next round.
-5. Push is idempotent. Re-sending a record after a crash produces the same end state.
+5. Push is idempotent. Re-sending a record after a crash produces the same end state: an unchanged record is not saved again and keeps its `sync_seq`.
+6. Each batch starts after the last key of the one before, so a row that stays dirty is offered once per run, never in a loop. Types are pushed in registration order, parents first.
+
+Records travel as **raw column values**, exactly as the database stores them, in both directions. Neither side applies casts or mutators to them. The server reads the push from the raw JSON body, so request middleware (`TrimStrings`, `ConvertEmptyStringsToNull`) can't alter pushed values.
 
 **Conflict rule:** the write that reaches the server last wins, per record. That's right for this data, which is almost all written by one person, usually on one device. A model can override `resolveSyncConflict($incoming, $existing)` if it ever needs to.
 
 ## Pull (server → client)
 
 1. `GET /sync/pull?type=itps&after={cursor}&limit=200`.
-2. Server returns rows with `sync_seq > cursor`, ordered by `sync_seq` (user-scoped: the user's rows only; tombstones included), plus `next_cursor` and `has_more`.
+2. Server returns rows with `sync_seq > cursor`, ordered by `sync_seq` (user-scoped: the user's rows only; tombstones included), plus `next_cursor` and `has_more`. The client-only columns (`sync_dirty`, `sync_rev`) are never sent.
 3. Client applies each row in a transaction. Upsert, or soft-delete for tombstones. **Skip any row that is locally dirty**: the local change will be pushed and win. Ignore columns the local table doesn't have: an older app version on an older schema must still apply pulls from a newer server.
 4. Advance the cursor only after the page is committed. Loop while `has_more`.
 5. Fire `SyncRecordPulled` (type, model, wasDeleted) after commit, for app-side work like audio downloads.
@@ -129,17 +133,20 @@ One run at a time, using a cache lock. Failures back off and retry. Sync never b
 
 ## API surface (server role)
 
-- A route macro, `Route::sync()`, registers `POST /sync/push` and `GET /sync/pull` under whatever prefix and middleware the host app chooses (ITP: `api.` + `auth:sanctum`).
-- Validation, the field allowlist, user scoping and rate limiting are handled by the package.
+- A route macro, `Route::sync()`, registers `POST /sync/push` and `GET /sync/pull` (named `sync.push` / `sync.pull`) under whatever prefix and middleware the host app chooses (ITP: `api.` + `auth:sanctum`).
+- Validation, the field allowlist, user scoping and rate limiting (`sync.server.requests_per_minute` per user) are handled by the package.
+- Responses are `{"data": {...}}`: push returns `{type, records, rejected}`, pull returns `{type, records, next_cursor, has_more}`. The client reads only `data`, so a host may add keys around it.
 
 ## Client transport
 
-- HTTP via Laravel's `Http` client, with a base URL and token supplied by the host app through a small resolver (ITP: the API host + token from SecureStorage).
-- Timeouts and retries are configurable.
+- HTTP via Laravel's `Http` client. The host binds `Lightwalker\Sync\Client\ServerEndpoint` to supply the base URL, the token and any extra headers (ITP: the API host, the token from SecureStorage, `X-App-Version`). The default reads `sync.client.*` config.
+- Timeouts and retries are configurable. Connection failures and 5xx are retried (push is idempotent); a 4xx is not.
+- A failed request throws `SyncFailed` with the server's status (`null` if unreachable), so the host can act on 401 (signed out elsewhere) or 426 (update required). Nothing local changes for the failed batch or page.
+- `SyncClient::run()` pushes then pulls under the `sync:run` cache lock, and returns null at once if another run holds it. `push()`, `pull()` and `signOut()` are also callable on their own. Scheduling runs (boot, foreground, debounce, network) is the host's job.
 
 ## Testing (package)
 
-- Testbench with **two SQLite connections in one process**, one acting as the server and one as the client, with the HTTP transport faked to call the server role in-process.
+- Testbench with **SQLite connections in one process**, one acting as the server and two as phones, with the HTTP transport faked to call the real `Route::sync()` endpoints in-process (`tests/SyncScenariosTest.php`; the endpoints alone in `tests/SyncEndpointsTest.php`).
 - Required scenarios:
   - create, update and delete round trips
   - edit during push (stays dirty)

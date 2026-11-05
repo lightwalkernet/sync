@@ -4,14 +4,27 @@ namespace Lightwalker\Sync;
 
 use InvalidArgumentException;
 
+/**
+ * The registered sync types, in registration order. That order is pull order: a parent type is
+ * registered before the types that reference it.
+ *
+ * @phpstan-type Definition array{type: string, model: class-string, scope: 'user'|'global', fields: list<string>, owner_key: string, pull_every: ?string}
+ */
 class SyncRegistry
 {
     /**
-     * Registered types, keyed by model class.
+     * Registered types, keyed by type, in registration order.
      *
-     * @var array<class-string, array{type: string, scope: 'user'|'global', fields: list<string>}>
+     * @var array<string, Definition>
      */
-    protected array $definitions = [];
+    protected array $types = [];
+
+    /**
+     * Type names, keyed by model class.
+     *
+     * @var array<class-string, string>
+     */
+    protected array $models = [];
 
     /**
      * @param  array<string, array{model: class-string, scope: string, fields?: list<string>, pull_every?: string, owner_key?: string}>  $models
@@ -28,21 +41,40 @@ class SyncRegistry
                 throw new InvalidArgumentException("Sync type [{$type}] needs a scope of \"user\" or \"global\".");
             }
 
-            if (isset($this->definitions[$model])) {
-                throw new InvalidArgumentException("Model [{$model}] is registered as both [{$this->definitions[$model]['type']}] and [{$type}].");
+            if (isset($this->models[$model])) {
+                throw new InvalidArgumentException("Model [{$model}] is registered as both [{$this->models[$model]}] and [{$type}].");
             }
 
-            $this->definitions[$model] = [
+            $this->models[$model] = $type;
+            $this->types[$type] = [
                 'type' => $type,
+                'model' => $model,
                 'scope' => $scope,
                 'fields' => array_values($definition['fields'] ?? []),
+                'owner_key' => $definition['owner_key'] ?? 'user_id',
+                'pull_every' => $definition['pull_every'] ?? null,
             ];
         }
     }
 
     public function has(string $model): bool
     {
-        return isset($this->definitions[$model]);
+        return isset($this->models[$model]);
+    }
+
+    public function hasType(string $type): bool
+    {
+        return isset($this->types[$type]);
+    }
+
+    /**
+     * Every type name, in pull order.
+     *
+     * @return list<string>
+     */
+    public function types(): array
+    {
+        return array_keys($this->types);
     }
 
     /**
@@ -50,7 +82,19 @@ class SyncRegistry
      */
     public function typeFor(string $model): string
     {
-        return $this->definitionFor($model)['type'];
+        return $this->models[$model] ?? throw new InvalidArgumentException(
+            "Model [{$model}] uses Syncable but is not registered in sync.models."
+        );
+    }
+
+    /**
+     * @return class-string
+     *
+     * @throws InvalidArgumentException
+     */
+    public function modelFor(string $type): string
+    {
+        return $this->definition($type)['model'];
     }
 
     /**
@@ -60,7 +104,7 @@ class SyncRegistry
      */
     public function scopeFor(string $model): string
     {
-        return $this->definitionFor($model)['scope'];
+        return $this->definition($this->typeFor($model))['scope'];
     }
 
     /**
@@ -72,7 +116,7 @@ class SyncRegistry
      */
     public function fieldsFor(string $model): array
     {
-        return $this->definitionFor($model)['fields'];
+        return $this->definition($this->typeFor($model))['fields'];
     }
 
     /**
@@ -82,20 +126,18 @@ class SyncRegistry
      */
     public function isPullOnly(string $model): bool
     {
-        $definition = $this->definitionFor($model);
+        $definition = $this->definition($this->typeFor($model));
 
         return $definition['scope'] === 'global' || $definition['fields'] === [];
     }
 
     /**
-     * @return array{type: string, scope: 'user'|'global', fields: list<string>}
+     * @return Definition
      *
      * @throws InvalidArgumentException
      */
-    protected function definitionFor(string $model): array
+    public function definition(string $type): array
     {
-        return $this->definitions[$model] ?? throw new InvalidArgumentException(
-            "Model [{$model}] uses Syncable but is not registered in sync.models."
-        );
+        return $this->types[$type] ?? throw new InvalidArgumentException("Sync type [{$type}] is not registered.");
     }
 }
