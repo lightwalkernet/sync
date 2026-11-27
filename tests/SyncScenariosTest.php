@@ -19,11 +19,18 @@ use Lightwalker\Sync\Tests\Fixtures\Profile;
 /*
  * The scenarios the spec requires (.ai/rules/sync.md, "Testing"), each run end to end: a phone's
  * database, the HTTP transport, the real endpoints and the server's database.
+ *
+ * Every scenario runs once with ULID keys and once with UUID keys on `notes` and `library`.
+ * `profiles` keeps ULIDs: its key is the user's id.
  */
 
 beforeEach(function () {
+    $key = $this->providedData()[0];
+
+    config(['sync.models.notes.key' => $key, 'sync.models.library.key' => $key]);
+
     $this->setUpSyncScenario();
-});
+})->with(['ulid', 'uuid']);
 
 /**
  * The note's row as stored on one side (server or phone), without casts.

@@ -41,8 +41,9 @@ Server-role behaviour must run wherever server-side writes happen. If the web bu
 - `scope: global`: pull-only, same for every user. Pulled at most every `pull_every` (ITP universals: daily; Cura ingredients: weekly).
 - `fields`: server-side allowlist of what a client may write. Anything else in a push is dropped. An empty list makes a `user` type pull-only: the client never marks its rows dirty, and a push for it is rejected.
 - `owner_key` (`user` scope only, default `user_id`): the column the server filters and stamps with the token's user. ITP's `users` type uses `id`, so a user pulls only their own row.
+- `key` (default `ulid`): the primary key's kind, `ulid` or `uuid`. Any other value throws when the registry is built. ITP uses ULIDs. The Cura program uses UUIDs, because it calculates some ids (a UUIDv5 of a row's natural key) so that two devices creating the same row offline arrive at the same id.
 
-Models use the `Syncable` trait (ULIDs, soft deletes, the hooks below).
+Models use the `Syncable` trait (a ULID or UUID key per the type's `key`, soft deletes, the hooks below), instead of `SoftDeletes`, `HasUlids` and `HasUuids`, never alongside them. It generates the key when a row is first saved, as `HasUlids` (a lowercase ULID) or `HasUuids` (a UUIDv7) would, and never replaces a key the host has already set. Pushed ids are validated as the type's kind; a UUID pushed to a ULID type, or the reverse, is rejected as malformed.
 
 ### Writes must go through the model
 
@@ -60,15 +61,17 @@ Itp::query()->where('user_id', $user->id)->updateSynced(['background_id' => $id]
 
 ## Schema
 
-A Blueprint macro, `$table->syncable()`, adds to every synced table, identically on MySQL and SQLite:
+A Blueprint macro, `$table->syncable()`, adds to every new synced table, identically on MySQL and SQLite (`$table->syncable('uuid')` for a UUID key):
 
 | Column | Purpose |
 |---|---|
-| `id` ULID primary key | Created wherever the record is born. Never remapped. Foreign keys reference ULIDs. |
+| `id` ULID or UUID primary key | Created wherever the record is born. Never remapped. Foreign keys reference it. |
 | `sync_seq` unsigned bigint, nullable, indexed | Server change number. Set by the server on every accepted write. On the client, the last server number seen for this row. |
 | `sync_dirty` boolean, default false | Client only: changed locally, not yet acknowledged. Unused on the server. |
 | `sync_rev` unsigned int, default 0 | Client only: bumped on every local write. Lets a push acknowledgement tell whether the row changed again mid-push. |
 | `deleted_at` | Soft delete = tombstone that syncs. |
+
+For a table that already exists with its own ULID or UUID key, `$table->syncableColumns()` adds only `sync_seq`, `sync_dirty` and `sync_rev`, and `deleted_at` only if the table lacks it. Identical on MySQL and SQLite. (The Cura tables need this: they exist already, with UUID keys and soft deletes.)
 
 Plus one server table, `sync_sequence`, holding a single atomic counter, and one client table, `sync_cursors` (model type → last `sync_seq` pulled, last pull time). The package ships both migrations. The host loads the one for its role.
 
@@ -146,7 +149,7 @@ One run at a time, using a cache lock. Failures back off and retry. Sync never b
 
 ## Testing (package)
 
-- Testbench with **SQLite connections in one process**, one acting as the server and two as phones, with the HTTP transport faked to call the real `Route::sync()` endpoints in-process (`tests/SyncScenariosTest.php`; the endpoints alone in `tests/SyncEndpointsTest.php`).
+- Testbench with **SQLite connections in one process**, one acting as the server and two as phones, with the HTTP transport faked to call the real `Route::sync()` endpoints in-process (`tests/SyncScenariosTest.php`; the endpoints alone in `tests/SyncEndpointsTest.php`). The scenarios run once with ULID keys and once with UUID keys. Key kinds, including two phones creating the same calculated UUID offline, are in `tests/KeyTypesTest.php`; its schema tests also run on MySQL when one is reachable (`SYNC_TEST_MYSQL_*`, default Herd's local server), and skip otherwise.
 - Required scenarios:
   - create, update and delete round trips
   - edit during push (stays dirty)
@@ -161,5 +164,5 @@ One run at a time, using a cache lock. Failures back off and retry. Sync never b
 
 ## Open questions
 
-- Fit with the Cura program. Cura's `platform.md` currently specifies its own engine (`app/Sync/`, UUID keys, an outbox, last-write-wins on `updated_at`). Adopting this package there means agreeing on string-key type (ULID vs UUID) and replacing `updated_at` ordering with server change numbers.
+- Fit with the Cura program. Cura's `platform.md` currently specifies its own engine (`app/Sync/`, UUID keys, an outbox, last-write-wins on `updated_at`). The key type is settled: a type may use UUID keys (`'key' => 'uuid'`, `.ai/specs/key-types.md`). What remains is replacing Cura's planned `updated_at` ordering and outbox with this package's server change numbers.
 - Whether the Cura program needs anything beyond `user` and `global` scopes (e.g. data shared between a practitioner and a client). If so, design the scope as a pluggable query hook now.

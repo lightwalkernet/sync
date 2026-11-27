@@ -27,6 +27,9 @@ return [
     | 'universals' => ['model' => UniversalItp::class, 'scope' => 'global', 'pull_every' => '1 day'],
     |
     | A "global" scope, or a "user" scope with no fields, is pull-only.
+    | 'key' => 'uuid' gives a type UUID keys instead of the default ULIDs;
+    | create its table with $table->syncable('uuid'), or add the sync
+    | columns to an existing table with $table->syncableColumns().
     | Registration order is pull order: register a parent type before the
     | types that reference it.
     |

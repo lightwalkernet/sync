@@ -30,6 +30,10 @@ class PushController
         $payload = json_decode($request->getContent(), true);
         $payload = is_array($payload) ? $payload : [];
 
+        // A ULID or a UUID, as the type's `key` says. An unknown type fails on `type` anyway.
+        $type = $payload['type'] ?? null;
+        $key = is_string($type) && $registry->hasType($type) ? $registry->definition($type)['key'] : 'ulid';
+
         $validated = Validator::make($payload, [
             'type' => [
                 'required',
@@ -43,7 +47,7 @@ class PushController
             ],
             'records' => ['required', 'array', 'list', 'max:'.config('sync.server.max_push_records')],
             'records.*' => ['array'],
-            'records.*.id' => ['required', 'string', 'ulid', 'distinct'],
+            'records.*.id' => ['required', 'string', $key, 'distinct'],
             'records.*.deleted' => ['sometimes', 'boolean'],
         ])->validate();
 

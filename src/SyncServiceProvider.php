@@ -8,6 +8,7 @@ use Illuminate\Http\Request;
 use Illuminate\Routing\Router;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
+use InvalidArgumentException;
 use Lightwalker\Sync\Client\ConfigServerEndpoint;
 use Lightwalker\Sync\Client\HttpTransport;
 use Lightwalker\Sync\Client\ServerEndpoint;
@@ -35,7 +36,7 @@ class SyncServiceProvider extends ServiceProvider
     /**
      * Bootstrap any package services.
      *
-     * @throws \InvalidArgumentException
+     * @throws InvalidArgumentException
      */
     public function boot(): void
     {
@@ -77,17 +78,42 @@ class SyncServiceProvider extends ServiceProvider
     }
 
     /**
-     * Register `$table->syncable()`: the ULID key, the sync columns and the soft-delete tombstone.
+     * Register the schema macros:
+     *
+     * - `$table->syncable()`: a ULID key (`syncable('uuid')`: a UUID key), the sync columns and
+     *   the soft-delete tombstone. For a new table.
+     * - `$table->syncableColumns()`: only the sync columns, plus `deleted_at` if the table lacks it.
+     *   For a table that already exists with its own key.
      */
     protected function registerBlueprintMacro(): void
     {
-        Blueprint::macro('syncable', function (): void {
+        $syncColumns = static function (Blueprint $table): void {
+            $table->unsignedBigInteger('sync_seq')->nullable()->index();
+            $table->boolean('sync_dirty')->default(false);
+            $table->unsignedInteger('sync_rev')->default(0);
+        };
+
+        Blueprint::macro('syncable', function (string $key = 'ulid') use ($syncColumns): void {
             /** @var Blueprint $this */
-            $this->ulid('id')->primary();
-            $this->unsignedBigInteger('sync_seq')->nullable()->index();
-            $this->boolean('sync_dirty')->default(false);
-            $this->unsignedInteger('sync_rev')->default(0);
+            match ($key) {
+                'ulid' => $this->ulid('id')->primary(),
+                'uuid' => $this->uuid('id')->primary(),
+                default => throw new InvalidArgumentException("Unknown sync key [{$key}]. Use \"ulid\" or \"uuid\"."),
+            };
+
+            $syncColumns($this);
             $this->softDeletes();
+        });
+
+        Blueprint::macro('syncableColumns', function () use ($syncColumns): void {
+            /** @var Blueprint $this */
+            $syncColumns($this);
+
+            $declared = collect($this->getAddedColumns())->contains(fn ($column) => $column->get('name') === 'deleted_at');
+
+            if (! $declared && ! $this->connection->getSchemaBuilder()->hasColumn($this->getTable(), 'deleted_at')) {
+                $this->softDeletes();
+            }
         });
     }
 

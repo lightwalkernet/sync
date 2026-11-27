@@ -4,10 +4,12 @@ namespace Lightwalker\Sync\Concerns;
 
 use Closure;
 use Illuminate\Database\Eloquent\Builder;
-use Illuminate\Database\Eloquent\Concerns\HasUlids;
+use Illuminate\Database\Eloquent\Concerns\HasUniqueStringIds;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Database\Query\Expression;
+use Illuminate\Support\Str;
+use InvalidArgumentException;
 use Lightwalker\Sync\Scopes\SyncableScope;
 use Lightwalker\Sync\SequenceCounter;
 use Lightwalker\Sync\SyncRegistry;
@@ -26,13 +28,18 @@ use LogicException;
  * `delete()`, `DB::table()`). Use `updateSynced()` for batch updates. `forceDelete()` removes the
  * row without a tombstone, so a client that already pulled it keeps its copy.
  *
- * Use this trait instead of `SoftDeletes` and `HasUlids`, never alongside them. Do not cast `sync_rev`.
+ * The primary key is a ULID or a UUID, as the type's `key` in `sync.models` says (ULID by
+ * default), generated when the row is first saved. A key the host has already set is kept, so a
+ * calculated UUID (e.g. a UUIDv5 of a natural key) survives.
+ *
+ * Use this trait instead of `SoftDeletes`, `HasUlids` and `HasUuids`, never alongside them. Do not
+ * cast `sync_rev`.
  *
  * @mixin Model
  */
 trait Syncable
 {
-    use HasUlids;
+    use HasUniqueStringIds;
     use SoftDeletes;
 
     /**
@@ -60,6 +67,32 @@ trait Syncable
     public static function resolveSyncConflict(array $incoming, ?Model $existing): array
     {
         return $incoming;
+    }
+
+    /**
+     * A new key of the type's registered kind: what `HasUlids` or `HasUuids` would generate.
+     *
+     * @throws InvalidArgumentException when the model is not registered in `sync.models`
+     */
+    public function newUniqueId(): string
+    {
+        return match (app(SyncRegistry::class)->keyFor(static::class)) {
+            'uuid' => (string) Str::uuid7(),
+            'ulid' => strtolower((string) Str::ulid()),
+        };
+    }
+
+    /**
+     * @param  mixed  $value
+     *
+     * @throws InvalidArgumentException when the model is not registered in `sync.models`
+     */
+    protected function isValidUniqueId($value): bool
+    {
+        return match (app(SyncRegistry::class)->keyFor(static::class)) {
+            'uuid' => Str::isUuid($value),
+            'ulid' => Str::isUlid($value),
+        };
     }
 
     public function initializeSyncable(): void

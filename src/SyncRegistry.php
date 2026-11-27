@@ -8,10 +8,15 @@ use InvalidArgumentException;
  * The registered sync types, in registration order. That order is pull order: a parent type is
  * registered before the types that reference it.
  *
- * @phpstan-type Definition array{type: string, model: class-string, scope: 'user'|'global', fields: list<string>, owner_key: string, pull_every: ?string}
+ * @phpstan-type Definition array{type: string, model: class-string, scope: 'user'|'global', key: 'ulid'|'uuid', fields: list<string>, owner_key: string, pull_every: ?string}
  */
 class SyncRegistry
 {
+    /**
+     * The key kinds a type may use. A missing `key` means `ulid`.
+     */
+    public const KEYS = ['ulid', 'uuid'];
+
     /**
      * Registered types, keyed by type, in registration order.
      *
@@ -27,7 +32,7 @@ class SyncRegistry
     protected array $models = [];
 
     /**
-     * @param  array<string, array{model: class-string, scope: string, fields?: list<string>, pull_every?: string, owner_key?: string}>  $models
+     * @param  array<string, array{model: class-string, scope: string, key?: string, fields?: list<string>, pull_every?: string, owner_key?: string}>  $models
      *
      * @throws InvalidArgumentException
      */
@@ -41,6 +46,12 @@ class SyncRegistry
                 throw new InvalidArgumentException("Sync type [{$type}] needs a scope of \"user\" or \"global\".");
             }
 
+            $key = $definition['key'] ?? 'ulid';
+
+            if (! in_array($key, self::KEYS, true)) {
+                throw new InvalidArgumentException("Sync type [{$type}] needs a key of \"ulid\" or \"uuid\".");
+            }
+
             if (isset($this->models[$model])) {
                 throw new InvalidArgumentException("Model [{$model}] is registered as both [{$this->models[$model]}] and [{$type}].");
             }
@@ -50,6 +61,7 @@ class SyncRegistry
                 'type' => $type,
                 'model' => $model,
                 'scope' => $scope,
+                'key' => $key,
                 'fields' => array_values($definition['fields'] ?? []),
                 'owner_key' => $definition['owner_key'] ?? 'user_id',
                 'pull_every' => $definition['pull_every'] ?? null,
@@ -105,6 +117,18 @@ class SyncRegistry
     public function scopeFor(string $model): string
     {
         return $this->definition($this->typeFor($model))['scope'];
+    }
+
+    /**
+     * The kind of primary key the model's rows use.
+     *
+     * @return 'ulid'|'uuid'
+     *
+     * @throws InvalidArgumentException
+     */
+    public function keyFor(string $model): string
+    {
+        return $this->definition($this->typeFor($model))['key'];
     }
 
     /**
