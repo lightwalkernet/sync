@@ -5,9 +5,11 @@ namespace Lightwalker\Sync\Client;
 use Carbon\CarbonInterval;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
+use Lightwalker\Sync\Events\SyncRecordNotApplied;
 use Lightwalker\Sync\Events\SyncRecordPulled;
 use Lightwalker\Sync\Events\SyncRecordRejected;
 use Lightwalker\Sync\Exceptions\SyncFailed;
@@ -58,9 +60,9 @@ class SyncClient
 
         try {
             $pushed = $this->push();
-            [$pulled, $skipped] = $this->pull($forceGlobal);
+            [$pulled, $skipped, $notApplied] = $this->pull($forceGlobal);
 
-            return new SyncReport($pushed, $pulled, $skipped);
+            return new SyncReport($pushed, $pulled, $skipped, $notApplied);
         } finally {
             $lock->release();
         }
@@ -131,7 +133,8 @@ class SyncClient
      * Pull every type in registration order. A `global` type is skipped until its `pull_every`
      * has elapsed since its last complete pull.
      *
-     * @return array{int, int} rows written, rows skipped because they were dirty locally
+     * @return array{int, int, int} rows written, rows skipped because they were dirty locally, rows
+     *                              the local database refused
      *
      * @throws SyncFailed
      */
@@ -141,6 +144,7 @@ class SyncClient
 
         $written = 0;
         $skipped = 0;
+        $notApplied = 0;
         $limit = (int) config('sync.client.pull_limit');
 
         foreach ($this->registry->types() as $type) {
@@ -158,17 +162,18 @@ class SyncClient
             do {
                 $page = $this->transport->pull($type, $after, $limit);
 
-                [$pageWritten, $pageSkipped] = $this->applyPage($type, $model, $page['records'], $page['next_cursor']);
+                [$pageWritten, $pageSkipped, $pageNotApplied] = $this->applyPage($type, $model, $page['records'], $page['next_cursor']);
 
                 $written += $pageWritten;
                 $skipped += $pageSkipped;
+                $notApplied += $pageNotApplied;
                 $after = $page['next_cursor'];
             } while ($page['has_more']);
 
             $cursors->clone()->where('type', $type)->update(['pulled_at' => Carbon::now()]);
         }
 
-        return [$written, $skipped];
+        return [$written, $skipped, $notApplied];
     }
 
     /**
@@ -223,8 +228,13 @@ class SyncClient
      * Columns the local table doesn't have are ignored, so an older schema still applies a newer
      * server's rows.
      *
+     * Each row is written in its own savepoint. A row the local database refuses is skipped, the
+     * page still commits and the cursor moves past it, and `SyncRecordNotApplied` announces it:
+     * one bad row must not stop every later pull. A deadlock or a locked database is not a refusal
+     * (it arrives as a `DeadlockException`), so it still fails the page and nothing is lost.
+     *
      * @param  list<array<string, mixed>>  $records
-     * @return array{int, int} rows written, rows skipped
+     * @return array{int, int, int} rows written, rows skipped because they were dirty, rows refused
      */
     protected function applyPage(string $type, Model $model, array $records, int $nextCursor): array
     {
@@ -232,7 +242,7 @@ class SyncClient
         $key = $model->getKeyName();
         $columns = array_values(array_diff($this->localColumns($connection, $model->getTable()), SyncServer::CLIENT_ONLY_COLUMNS));
 
-        $written = $connection->transaction(function () use ($connection, $model, $key, $columns, $records, $type, $nextCursor): array {
+        [$written, $refused] = $connection->transaction(function () use ($connection, $model, $key, $columns, $records, $type, $nextCursor): array {
             $dirty = $records === [] ? [] : $connection->table($model->getTable())
                 ->whereIn($key, array_column($records, $key))
                 ->where('sync_dirty', true)
@@ -244,8 +254,17 @@ class SyncClient
                 fn (array $row): bool => ! in_array($row[$key], $dirty, true),
             ));
 
+            $written = [];
+            $refused = [];
+
             foreach ($rows as $row) {
-                $connection->table($model->getTable())->upsert([$row], [$key], array_values(array_diff(array_keys($row), [$key])));
+                try {
+                    $connection->transaction(fn () => $connection->table($model->getTable())->upsert([$row], [$key], array_values(array_diff(array_keys($row), [$key]))));
+
+                    $written[] = $row;
+                } catch (QueryException $exception) {
+                    $refused[] = [(string) $row[$key], $exception];
+                }
             }
 
             $connection->table('sync_cursors')->upsert(
@@ -254,7 +273,7 @@ class SyncClient
                 ['cursor'],
             );
 
-            return $rows;
+            return [$written, $refused];
         });
 
         foreach ($written as $row) {
@@ -265,7 +284,11 @@ class SyncClient
             ));
         }
 
-        return [count($written), count($records) - count($written)];
+        foreach ($refused as [$id, $exception]) {
+            event(new SyncRecordNotApplied($type, $id, $exception));
+        }
+
+        return [count($written), count($records) - count($written) - count($refused), count($refused)];
     }
 
     /**

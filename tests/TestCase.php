@@ -14,6 +14,8 @@ use Illuminate\Support\Facades\Route;
 use Lightwalker\Sync\SyncServiceProvider;
 use Lightwalker\Sync\Tests\Fixtures\LibraryItem;
 use Lightwalker\Sync\Tests\Fixtures\Note;
+use Lightwalker\Sync\Tests\Fixtures\Notebook;
+use Lightwalker\Sync\Tests\Fixtures\Page;
 use Lightwalker\Sync\Tests\Fixtures\Profile;
 use Orchestra\Testbench\TestCase as Orchestra;
 
@@ -113,6 +115,26 @@ abstract class TestCase extends Orchestra
     }
 
     /**
+     * Register the parent and child fixture types after the existing ones, and make their tables:
+     * on the server and both phones, then the pages' owner column on the server only. Call it
+     * after `setUpSyncScenario()`. Only the tests that use these types call it, so every other
+     * test runs against exactly the types it always has.
+     */
+    protected function setUpChildTypes(string $key): void
+    {
+        config([
+            'sync.models.notebooks' => ['model' => Notebook::class, 'scope' => 'user', 'key' => $key, 'fields' => ['title']],
+            'sync.models.pages' => ['model' => Page::class, 'scope' => 'user', 'key' => $key, 'fields' => ['notebook_id', 'position', 'body']],
+        ]);
+
+        foreach (['server', 'client_a', 'client_b'] as $connection) {
+            $this->migratePath($connection, __DIR__.'/Fixtures/child-migrations/both');
+        }
+
+        $this->migratePath('server', __DIR__.'/Fixtures/child-migrations/server');
+    }
+
+    /**
      * Run code as the server: its database and the server role.
      *
      * @template TResult
@@ -194,5 +216,10 @@ abstract class TestCase extends Orchestra
         foreach ([$rolePath, __DIR__.'/Fixtures/migrations'] as $path) {
             $this->artisan('migrate', ['--database' => $connection, '--path' => $path, '--realpath' => true])->assertSuccessful();
         }
+    }
+
+    protected function migratePath(string $connection, string $path): void
+    {
+        $this->artisan('migrate', ['--database' => $connection, '--path' => $path, '--realpath' => true])->assertSuccessful();
     }
 }

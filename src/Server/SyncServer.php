@@ -2,7 +2,9 @@
 
 namespace Lightwalker\Sync\Server;
 
+use Illuminate\Database\DeadlockException;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Arr;
 use Lightwalker\Sync\SyncRegistry;
 
@@ -20,6 +22,21 @@ class SyncServer
      * Columns that only mean something on the client.
      */
     public const CLIENT_ONLY_COLUMNS = ['sync_dirty', 'sync_rev'];
+
+    /**
+     * A rejected record's reason: its id is someone else's row. A missing row would get the same.
+     */
+    public const REJECTED_NOT_FOUND = 'not_found';
+
+    /**
+     * A rejected record's reason: the model's `acceptsSyncPush()` said no.
+     */
+    public const REJECTED_REFUSED = 'refused';
+
+    /**
+     * A rejected record's reason: the database refused the write, or it deadlocked.
+     */
+    public const REJECTED_INVALID = 'invalid';
 
     public function __construct(protected SyncRegistry $registry) {}
 
@@ -54,13 +71,21 @@ class SyncServer
     }
 
     /**
-     * Apply each pushed record in its own transaction, as the signed-in user.
+     * Apply each pushed record in its own transaction, as the signed-in user. One record's answer
+     * never stops the others.
      *
      * - The owner key always comes from the token, never from the record.
      * - Only allowlisted fields are written; everything else is dropped.
      * - A record that exists but belongs to someone else is rejected, with the same reason as a
      *   missing one would get, so a push can't probe for other users' ids.
+     * - A record the model's `acceptsSyncPush()` refuses is rejected and nothing is written.
+     * - A record the database refuses, or that deadlocks, is rejected and reported, and the next
+     *   record goes on. The database's message is never sent back: it can name another person's
+     *   values. A deadlock is a `DeadlockException`, not a `QueryException`, when it happens in
+     *   the row write (a transaction inside the record's own).
      * - Re-sending an already applied record changes nothing and returns the same `sync_seq`.
+     *
+     * Anything else thrown is a fault in the server's code and fails the whole request.
      *
      * @param  list<array<string, mixed>>  $records  `id`, optional `deleted`, and field values
      * @return array{records: list<array{id: string, sync_seq: int}>, rejected: list<array{id: string, reason: string}>}
@@ -72,11 +97,17 @@ class SyncServer
         $result = ['records' => [], 'rejected' => []];
 
         foreach ($records as $record) {
-            $sequence = $this->applyPushedRecord($definition, $userId, $record);
+            try {
+                $outcome = $this->applyPushedRecord($definition, $userId, $record);
+            } catch (QueryException|DeadlockException $exception) {
+                report($exception);
 
-            $sequence === null
-                ? $result['rejected'][] = ['id' => (string) $record['id'], 'reason' => 'not_found']
-                : $result['records'][] = ['id' => (string) $record['id'], 'sync_seq' => $sequence];
+                $outcome = self::REJECTED_INVALID;
+            }
+
+            is_int($outcome)
+                ? $result['records'][] = ['id' => (string) $record['id'], 'sync_seq' => $outcome]
+                : $result['rejected'][] = ['id' => (string) $record['id'], 'reason' => $outcome];
         }
 
         return $result;
@@ -85,19 +116,19 @@ class SyncServer
     /**
      * @param  Definition  $definition
      * @param  array<string, mixed>  $record
-     * @return int|null the row's `sync_seq`, or null when the record is rejected
+     * @return int|string the row's `sync_seq`, or the reason the record is rejected
      */
-    protected function applyPushedRecord(array $definition, string|int $userId, array $record): ?int
+    protected function applyPushedRecord(array $definition, string|int $userId, array $record): int|string
     {
         $prototype = $this->newModel($definition);
         $ownerKey = $definition['owner_key'];
 
-        return $prototype->getConnection()->transaction(function () use ($definition, $prototype, $ownerKey, $userId, $record): ?int {
+        return $prototype->getConnection()->transaction(function () use ($definition, $prototype, $ownerKey, $userId, $record): int|string {
             /** @var Model|null $existing */
             $existing = $prototype->newQueryWithoutScopes()->whereKey($record['id'])->lockForUpdate()->first();
 
             if ($existing !== null && (string) $existing->getAttribute($ownerKey) !== (string) $userId) {
-                return null;
+                return self::REJECTED_NOT_FOUND;
             }
 
             $writable = array_values(array_diff($definition['fields'], [$ownerKey, $prototype->getKeyName()]));
@@ -112,6 +143,10 @@ class SyncServer
             ]);
 
             $model->setRawAttributes([...$model->getAttributes(), ...$incoming]);
+
+            if (! $model->acceptsSyncPush($userId)) {
+                return self::REJECTED_REFUSED;
+            }
 
             if (filter_var($record['deleted'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
                 if (! $model->exists || $model->isDirty()) {

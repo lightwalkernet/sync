@@ -40,10 +40,21 @@ Server-role behaviour must run wherever server-side writes happen. If the web bu
 - `scope: user`: two-way, filtered by `user_id` on the server. The server sets `user_id` from the token and never trusts the client's value.
 - `scope: global`: pull-only, same for every user. Pulled at most every `pull_every` (ITP universals: daily; Cura ingredients: weekly).
 - `fields`: server-side allowlist of what a client may write. Anything else in a push is dropped. An empty list makes a `user` type pull-only: the client never marks its rows dirty, and a push for it is rejected.
-- `owner_key` (`user` scope only, default `user_id`): the column the server filters and stamps with the token's user. ITP's `users` type uses `id`, so a user pulls only their own row.
+- `owner_key` (`user` scope only, default `user_id`): the column the server filters and stamps with the token's user. ITP's `users` type uses `id`, so a user pulls only their own row. It must exist on the **server's** table; it need not exist on the client's.
 - `key` (default `ulid`): the primary key's kind, `ulid` or `uuid`. Any other value throws when the registry is built. ITP uses ULIDs. The Cura program uses UUIDs, because it calculates some ids (a UUIDv5 of a row's natural key) so that two devices creating the same row offline arrive at the same id.
 
 Models use the `Syncable` trait (a ULID or UUID key per the type's `key`, soft deletes, the hooks below), instead of `SoftDeletes`, `HasUlids` and `HasUuids`, never alongside them. It generates the key when a row is first saved, as `HasUlids` (a lowercase ULID) or `HasUuids` (a UUIDv7) would, and never replaces a key the host has already set. Pushed ids are validated as the type's kind; a UUID pushed to a ULID type, or the reverse, is rejected as malformed.
+
+### Tables that reach their owner through a parent
+
+A child table with no owner column of its own (a day's entries, say) gets one **on the server only**: fill it on every server-side create (from the parent), index it with `sync_seq`, and leave it off the client's table. Push never sends it (it is not in `fields`, and the server takes the owner from the token), and pull drops it on a client whose table lacks it. This keeps every pull one indexed query. A pluggable owner query was considered and turned down: it would join up to three tables deep on every pull and scan the whole table on a first one.
+
+### Refusing a pushed record: `acceptsSyncPush()`
+
+The owner check covers only the record's own id. Every other column is an opaque value, so without more a phone could push a row that points at another user's data: a new entry in someone else's day, or its own day moved onto someone else's enrolment. A model guards this by overriding `acceptsSyncPush(string|int $userId): bool`, which the server calls on the model as it would be saved (pushed values applied, before anything is written, inside the record's transaction). False rejects the record as `refused` and writes nothing. The default takes everything.
+
+- Override it for **every column that points at another owned row**, whether or not the table has its own owner column: a day pointing at an enrolment as much as an entry pointing at a day. Query the parent with trashed rows included.
+- **Answer false for a parent that does not exist; never throw.** Anything a hook throws is a fault in the server's code: it fails the whole push, and the phone that sent it stops syncing until the server is fixed. A missing parent also gets the same answer as another user's, so a push cannot tell the two apart.
 
 ### Writes must go through the model
 
@@ -99,7 +110,10 @@ The `UPDATE` takes a row lock on the counter. That lock is held until the write'
 1. Select dirty rows per user-scoped type, in batches (default 100), oldest first. Remember each row's `sync_rev`.
 2. `POST /sync/push` with `{type, records: [{id, ...fields, deleted}]}`.
 3. Server, per record, in a transaction: upsert by `id` within the user's scope (restore or soft-delete as needed), keep only allowlisted fields, stamp the next `sync_seq`. The owner key always comes from the token, even if it is allowlisted. Respond with `{id, sync_seq}` per record.
-   - A record whose `id` belongs to another user's row is **rejected** (`rejected: [{id, reason: "not_found"}]`), the same answer a probe for a missing id would get. The client keeps it dirty and fires `SyncRecordRejected`.
+   - A record whose `id` belongs to another user's row is **rejected** (`rejected: [{id, reason: "not_found"}]`), the same answer a probe for a missing id would get.
+   - A record the model's `acceptsSyncPush()` refuses is rejected as `refused`, and nothing is written.
+   - A record the database refuses (`QueryException`), or whose write deadlocks (`DeadlockException`: the row write runs in a transaction inside the record's own, and there Laravel raises a deadlock as that, not as a `QueryException`), is rejected as `invalid` and passed to `report()`. The database's message is never sent back. The other records go on: one bad record must not stop a phone syncing. Any other exception is a fault in the server's code and fails the whole request.
+   - For every rejection the client keeps the row dirty and fires `SyncRecordRejected` with the reason (`SyncServer::REJECTED_*`). The row is offered again on every run, and while it is dirty the server's version is not pulled over it.
 4. Client, per acknowledged record: store `sync_seq`; clear `sync_dirty` **only if** `sync_rev` still equals the remembered value. Otherwise it changed during the push and stays dirty for the next round.
 5. Push is idempotent. Re-sending a record after a crash produces the same end state: an unchanged record is not saved again and keeps its `sync_seq`.
 6. Each batch starts after the last key of the one before, so a row that stays dirty is offered once per run, never in a loop. Types are pushed in registration order, parents first.
@@ -112,7 +126,7 @@ Records travel as **raw column values**, exactly as the database stores them, in
 
 1. `GET /sync/pull?type=itps&after={cursor}&limit=200`.
 2. Server returns rows with `sync_seq > cursor`, ordered by `sync_seq` (user-scoped: the user's rows only; tombstones included), plus `next_cursor` and `has_more`. The client-only columns (`sync_dirty`, `sync_rev`) are never sent.
-3. Client applies each row in a transaction. Upsert, or soft-delete for tombstones. **Skip any row that is locally dirty**: the local change will be pushed and win. Ignore columns the local table doesn't have: an older app version on an older schema must still apply pulls from a newer server.
+3. Client applies each row in a transaction. Upsert, or soft-delete for tombstones. **Skip any row that is locally dirty**: the local change will be pushed and win. Ignore columns the local table doesn't have: an older app version on an older schema must still apply pulls from a newer server. Each row is written in its own savepoint: a row the local database refuses (a clash on a unique index under another id) is skipped, the page still commits and the cursor moves past it, and `SyncRecordNotApplied` announces it after the commit (`SyncReport::$notApplied` counts them). It is not fetched again until it changes on the server. A deadlock or a locked database is not a refusal: it fails the page as before, and nothing is skipped.
 4. Advance the cursor only after the page is committed. Loop while `has_more`.
 5. Fire `SyncRecordPulled` (type, model, wasDeleted) after commit, for app-side work like audio downloads.
 
@@ -161,8 +175,10 @@ One run at a time, using a cache lock. Failures back off and retry. Sync never b
   - a pushed `user_id` being ignored
   - a non-allowlisted field being dropped
   - sign-out wipe
+- Refusals (`tests/RefusalsTest.php`, `.ai/specs/refusals-and-child-tables.md`): `acceptsSyncPush()` refusing a record pointing at another user's row, and one pointing at a row that does not exist, with the same reason; a database error and a `DeadlockException` each rejecting one record while the rest are acknowledged and the run goes on to pull; the database's message never sent; any other exception still failing the request; a pulled row the client's database refuses being skipped once and not fetched again.
+- Child tables (`tests/ChildTypesTest.php`): an owner column on the server's table only, with creates, edits, tombstones and two phones crossing over it. Their fixture types are registered by `TestCase::setUpChildTypes()` in those tests alone.
 
 ## Open questions
 
 - Fit with the Cura program. Cura's `platform.md` currently specifies its own engine (`app/Sync/`, UUID keys, an outbox, last-write-wins on `updated_at`). The key type is settled: a type may use UUID keys (`'key' => 'uuid'`, `.ai/specs/key-types.md`). What remains is replacing Cura's planned `updated_at` ordering and outbox with this package's server change numbers.
-- Whether the Cura program needs anything beyond `user` and `global` scopes (e.g. data shared between a practitioner and a client). If so, design the scope as a pluggable query hook now.
+- Whether the Cura program needs anything beyond `user` and `global` scopes (e.g. data shared between a practitioner and a client). If so, design the scope as a pluggable query hook now. (Tables that reach their owner through a parent are settled without one: a server-only owner column, under *Registering models*.)

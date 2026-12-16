@@ -70,6 +70,24 @@ trait Syncable
     }
 
     /**
+     * Whether the server takes this pushed record from this user. The default takes every one.
+     *
+     * Called on the model as it would be saved: the pushed values applied over the server's row
+     * (or a new row with its key and owner set), after the owner check and `resolveSyncConflict()`,
+     * before anything is written, inside the record's transaction. `exists` says whether the row
+     * is new; `getOriginal()` holds the server's values. A tombstone is offered too.
+     *
+     * Override it for every column that points at another owned row, and answer false when that
+     * row is someone else's **or does not exist**. Never throw: anything thrown here fails the
+     * whole push, and the phone that sent it stops syncing until the server is fixed. A missing
+     * parent and another user's parent get the same answer, so a push cannot tell them apart.
+     */
+    public function acceptsSyncPush(string|int $userId): bool
+    {
+        return true;
+    }
+
+    /**
      * A new key of the type's registered kind: what `HasUlids` or `HasUuids` would generate.
      *
      * @throws InvalidArgumentException when the model is not registered in `sync.models`
