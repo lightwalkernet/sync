@@ -6,11 +6,13 @@ use Closure;
 use Illuminate\Auth\AuthenticationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Lightwalker\Sync\Server\SyncServer;
 use Lightwalker\Sync\SyncRegistry;
+use Throwable;
 
 class PushController
 {
@@ -20,10 +22,13 @@ class PushController
      * Reads the raw JSON body, so host middleware such as `TrimStrings` and
      * `ConvertEmptyStringsToNull` can't change pushed values.
      *
+     * Validation and authentication answer as Laravel does. Anything the server's sync work throws
+     * answers a bare 500 (`ServerError`), so no message reaches the phone.
+     *
      * @throws AuthenticationException
      * @throws ValidationException
      */
-    public function __invoke(Request $request, SyncServer $server, SyncRegistry $registry): JsonResponse
+    public function __invoke(Request $request, SyncServer $server, SyncRegistry $registry): JsonResponse|Response
     {
         $user = $request->user() ?? throw new AuthenticationException;
 
@@ -51,7 +56,11 @@ class PushController
             'records.*.deleted' => ['sometimes', 'boolean'],
         ])->validate();
 
-        $result = $server->push($validated['type'], $user->getAuthIdentifier(), $payload['records']);
+        try {
+            $result = $server->push($validated['type'], $user->getAuthIdentifier(), $payload['records']);
+        } catch (Throwable $exception) {
+            return ServerError::answer($exception);
+        }
 
         return new JsonResponse(['data' => ['type' => $validated['type'], ...$result]]);
     }

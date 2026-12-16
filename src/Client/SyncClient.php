@@ -17,6 +17,7 @@ use Lightwalker\Sync\Server\SyncServer;
 use Lightwalker\Sync\SyncRegistry;
 use Lightwalker\Sync\SyncRole;
 use LogicException;
+use Throwable;
 
 /**
  * The client half of the protocol: push local changes, then pull the server's.
@@ -28,6 +29,13 @@ use LogicException;
  */
 class SyncClient
 {
+    /**
+     * The SQLSTATE class of an integrity-constraint error: unique, primary key, not null, check,
+     * foreign key, or a trigger's `RAISE()`. A pulled row refused with one of these will never fit,
+     * so it is skipped. Every other database error fails the page, which is offered again.
+     */
+    public const INTEGRITY_CONSTRAINT_CLASS = '23';
+
     /**
      * Local table columns, keyed by connection and table.
      *
@@ -228,13 +236,21 @@ class SyncClient
      * Columns the local table doesn't have are ignored, so an older schema still applies a newer
      * server's rows.
      *
-     * Each row is written in its own savepoint. A row the local database refuses is skipped, the
-     * page still commits and the cursor moves past it, and `SyncRecordNotApplied` announces it:
-     * one bad row must not stop every later pull. A deadlock or a locked database is not a refusal
-     * (it arrives as a `DeadlockException`), so it still fails the page and nothing is lost.
+     * Each row is written in its own savepoint. A row the local database refuses with an
+     * integrity-constraint error is skipped, the page still commits and the cursor moves past it,
+     * and `SyncRecordNotApplied` announces it: one row that can never fit must not stop every later
+     * pull. Any other database error (a full disk, an I/O fault, a schema fault, a locked database)
+     * fails the page: nothing of it is written, the cursor stays, and the next run offers it again.
+     *
+     * A failed page always leaves the connection at the transaction level it started at. On a full
+     * disk SQLite ends the whole transaction itself, so Laravel's rollback to the row's savepoint
+     * fails ("no such savepoint") and its count of open transactions stays too high; without the
+     * rollback below, no later write on that connection would ever commit.
      *
      * @param  list<array<string, mixed>>  $records
      * @return array{int, int, int} rows written, rows skipped because they were dirty, rows refused
+     *
+     * @throws Throwable the database's own error, after the rollback
      */
     protected function applyPage(string $type, Model $model, array $records, int $nextCursor): array
     {
@@ -242,39 +258,15 @@ class SyncClient
         $key = $model->getKeyName();
         $columns = array_values(array_diff($this->localColumns($connection, $model->getTable()), SyncServer::CLIENT_ONLY_COLUMNS));
 
-        [$written, $refused] = $connection->transaction(function () use ($connection, $model, $key, $columns, $records, $type, $nextCursor): array {
-            $dirty = $records === [] ? [] : $connection->table($model->getTable())
-                ->whereIn($key, array_column($records, $key))
-                ->where('sync_dirty', true)
-                ->pluck($key)
-                ->all();
+        $level = $connection->transactionLevel();
 
-            $rows = array_values(array_filter(
-                array_map(fn (array $record): array => Arr::only($record, $columns), $records),
-                fn (array $row): bool => ! in_array($row[$key], $dirty, true),
-            ));
+        try {
+            [$written, $refused] = $connection->transaction(fn (): array => $this->writePage($connection, $model, $key, $columns, $records, $type, $nextCursor));
+        } catch (Throwable $exception) {
+            $connection->rollBack($level);
 
-            $written = [];
-            $refused = [];
-
-            foreach ($rows as $row) {
-                try {
-                    $connection->transaction(fn () => $connection->table($model->getTable())->upsert([$row], [$key], array_values(array_diff(array_keys($row), [$key]))));
-
-                    $written[] = $row;
-                } catch (QueryException $exception) {
-                    $refused[] = [(string) $row[$key], $exception];
-                }
-            }
-
-            $connection->table('sync_cursors')->upsert(
-                [['type' => $type, 'cursor' => $nextCursor]],
-                ['type'],
-                ['cursor'],
-            );
-
-            return [$written, $refused];
-        });
+            throw $exception;
+        }
 
         foreach ($written as $row) {
             event(new SyncRecordPulled(
@@ -289,6 +281,64 @@ class SyncClient
         }
 
         return [count($written), count($records) - count($written) - count($refused), count($refused)];
+    }
+
+    /**
+     * The page's writes, inside its transaction: each row not dirty locally in its own savepoint,
+     * then the type's cursor.
+     *
+     * @param  list<string>  $columns
+     * @param  list<array<string, mixed>>  $records
+     * @return array{list<array<string, mixed>>, list<array{string, QueryException}>} rows written, rows refused
+     *
+     * @throws QueryException any database error but an integrity-constraint one
+     */
+    protected function writePage(Connection $connection, Model $model, string $key, array $columns, array $records, string $type, int $nextCursor): array
+    {
+        $dirty = $records === [] ? [] : $connection->table($model->getTable())
+            ->whereIn($key, array_column($records, $key))
+            ->where('sync_dirty', true)
+            ->pluck($key)
+            ->all();
+
+        $rows = array_values(array_filter(
+            array_map(fn (array $record): array => Arr::only($record, $columns), $records),
+            fn (array $row): bool => ! in_array($row[$key], $dirty, true),
+        ));
+
+        $written = [];
+        $refused = [];
+
+        foreach ($rows as $row) {
+            try {
+                $connection->transaction(fn () => $connection->table($model->getTable())->upsert([$row], [$key], array_values(array_diff(array_keys($row), [$key]))));
+
+                $written[] = $row;
+            } catch (QueryException $exception) {
+                if (! $this->isIntegrityConstraintError($exception)) {
+                    throw $exception;
+                }
+
+                $refused[] = [(string) $row[$key], $exception];
+            }
+        }
+
+        $connection->table('sync_cursors')->upsert(
+            [['type' => $type, 'cursor' => $nextCursor]],
+            ['type'],
+            ['cursor'],
+        );
+
+        return [$written, $refused];
+
+    }
+
+    /**
+     * Whether the database refused a row because of its values, not because of a fault.
+     */
+    protected function isIntegrityConstraintError(QueryException $exception): bool
+    {
+        return str_starts_with((string) ($exception->errorInfo[0] ?? ''), self::INTEGRITY_CONSTRAINT_CLASS);
     }
 
     /**

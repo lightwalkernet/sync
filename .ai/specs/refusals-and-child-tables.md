@@ -13,6 +13,14 @@ a hook answers false for a missing parent and never throws; the rules say the
 hook covers every column pointing at another owned row. The suite went from
 117 to 143 tests, all green, none of the 117 edited.
 
+**Follow-up, 16 December 2026**, after Fable's review of `51da3c2`, in one
+more commit with this file (section *Follow-up after review* below): a pull
+skips a row only for an integrity-constraint error; a failed page leaves the
+connection at the transaction level it started at; the push and pull
+endpoints answer a bare 500 when the server's sync work throws; more hook
+tests. The suite went from 143 to 156; of the 143, only the move test was
+changed, as asked, to compare the whole row and the change counter.
+
 ## Why
 
 The Cura programme will sync 11 tables through this package: a person's
@@ -107,16 +115,19 @@ database error in one record no longer fails the request:
 - Carry on with the next record. The response is 200 with the rest
   acknowledged.
 - Only those two. Any other exception is a bug in the server's code (a hook
-  that throws, a type error) and still fails the request as today. Fixing the
-  server unblocks every phone, whereas a bad record would never fix itself.
+  that throws, a type error) and still fails the request, now with a bare 500
+  (follow-up, item 4). Fixing the server unblocks every phone, whereas a bad
+  record would never fix itself.
 - **A deadlock is not always a `QueryException`.** The row write runs at
   transaction level 2: the record's transaction in `applyPushedRecord()`, then
   `Syncable::writeSynced()`'s around the write. At a level above 1, Laravel's
   `ManagesTransactions::handleTransactionException()` rolls back and throws
   `Illuminate\Database\DeadlockException`, which extends `PDOException`, not
-  `QueryException`. A deadlock or a lost connection is rejected like any other
-  database error, and the row is offered again on the next run, so nothing is
-  lost.
+  `QueryException`. A deadlock is rejected like any other database error,
+  and the row is offered again on the next run. A lost connection mostly
+  escapes as a `PDOException` (Laravel's rollback on the dead connection
+  throws it, not a `QueryException`), so the request answers 500 and the
+  whole batch is offered again. Nothing is lost either way.
 
 The three reasons become named constants on `SyncServer`, each said in one
 place:
@@ -146,11 +157,16 @@ guard, not a known fault.
 
 - In `applyPage()`, write each row inside its own savepoint (a nested
   `transaction()`), so one refusal does not undo the others.
-- A row the local database refuses (`QueryException`) is skipped. The page
-  still commits and the cursor still advances. A deadlock or a locked
-  database is not a refusal: inside the savepoint Laravel raises it as a
-  `DeadlockException`, which is not caught, so the page rolls back as today
-  and nothing is skipped. Fire a new event,
+- A failed page leaves the connection at the transaction level it started
+  at: `applyPage()` reads `transactionLevel()` first and, on any `Throwable`,
+  rolls back to it before rethrowing (follow-up, item 2).
+- A row the local database refuses with an integrity-constraint error
+  (SQLSTATE class 23: unique, primary key, not null, check, foreign key, a
+  trigger's `RAISE()`) is skipped. The page still commits and the cursor
+  still advances. Every other database error (a full disk, an I/O fault, a
+  schema fault, a locked database) is not a refusal: it fails the page,
+  nothing of it is written, the cursor stays, and the next run offers it
+  again. Fire a new event,
   **`SyncRecordNotApplied`** (`type`, `id`, the exception), after the page
   commits, so the host can log it.
 - The skipped row is not fetched again until it changes on the server. That
@@ -206,7 +222,9 @@ Update `.ai/rules/sync.md`:
   touch nothing of theirs.) ITP's behaviour does change once it takes this
   commit: a record its database refuses is rejected and the sync goes on,
   where today the sync stops. ITP listens to no rejection event, so such a
-  record is only seen in the server's log.
+  record is only seen in the server's log. An ITP phone also now skips a
+  pulled row its own database refuses with an integrity-constraint error,
+  seen only through `SyncRecordNotApplied`, which ITP does not listen to.
 - **The existing tests' setup stays as it is.** Register the new fixture types
   inside the new tests (`TestCase::setUpChildTypes()`, called from their
   `beforeEach`), not in `TestCase::defineEnvironment()`, so the old tests run
@@ -237,7 +255,12 @@ its own fixture migration that runs only on the `server` connection.
   rejected `refused`, the same reason, so a push cannot tell the two apart.
   The fixture's hook answers false and does not throw.
 - A phone moves its own page onto another user's notebook: rejected
-  `refused`, the server's page unchanged.
+  `refused`, the server's whole row and the change counter unchanged.
+- The same for a tombstone (the user's own page, moved onto another user's
+  notebook and deleted), a restore (the user's tombstoned page, moved and
+  restored) and a new tombstone (a new page in another user's notebook,
+  deleted before it was ever pushed): each rejected `refused`, the server's
+  row as it was (or none), the counter unchanged.
 - A phone pushes a page into its own notebook, both new in the same run:
   accepted (parents are pushed first, so the notebook is there).
 - A model without an override accepts everything (the existing scenarios
@@ -256,14 +279,24 @@ its own fixture migration that runs only on the `server` connection.
   turns into a `DeadlockException`): that record is rejected `invalid` and
   reported, the rest are acknowledged.
 - An exception that is neither, thrown from the host's code (a model event
-  here), still fails the request with 500 and changes nothing on the phone
-  (as today).
+  here), still fails the request with 500 and changes nothing on the phone.
+- With `app.debug` on and a planted message, the push and pull endpoints
+  answer a bare 500 whose body does not contain it, and report the
+  exception; validation and authentication answer as before
+  (`tests/ServerErrorsTest.php`).
 
 **One record at a time, pull**
 
 - A pulled page clashes with a local row on a unique index: the other rows on
   the page are written, the cursor advances past it, `SyncRecordNotApplied`
   fires once for it, and the next run does not fetch it again.
+- A trigger raising a database error that is not a constraint (`json_extract`
+  on bad JSON) on one row: `run()` throws `QueryException`, no row of the page
+  is written, the cursor is unchanged, `SyncRecordNotApplied` does not fire.
+  With the trigger dropped, the next run writes all three.
+- A full disk (`PRAGMA max_page_count`, on a file database) fails a page:
+  afterwards `transactionLevel()` is 0, and a row written on that connection
+  in a transaction is visible from a second connection.
 
 **The server-only owner column**
 
@@ -280,6 +313,32 @@ Built as `tests/RefusalsTest.php` (the hook, push and pull one at a time) and
 `tests/ChildTypesTest.php` (the server-only owner column), with the fixtures
 `Notebook`, `Page` and `tests/Fixtures/child-migrations/`, registered by
 `TestCase::setUpChildTypes()`.
+
+## Follow-up after review
+
+Fable reviewed `51da3c2` and found two faults in `SyncClient::applyPage()`.
+Built in one more commit, with this file and `.ai/rules/sync.md`:
+
+1. **A pull skipped too much.** It skipped a row for good on any
+   `QueryException`, so a fault on the phone (a full disk, an I/O error, a
+   schema fault) made rows go missing for good. It now skips only an
+   integrity-constraint error (`errorInfo[0]` starting `23`,
+   `SyncClient::INTEGRITY_CONSTRAINT_CLASS`) and rethrows every other.
+2. **A failed page could leave the connection unable to commit.** On a full
+   disk SQLite ends the whole transaction itself; Laravel's rollback to the
+   row's savepoint then fails with "no such savepoint" and its count of open
+   transactions stays at 2, so no later write on that connection commits.
+   `applyPage()` now reads `transactionLevel()` before the page, and on any
+   `Throwable` calls `rollBack()` to that level and rethrows.
+3. **Hook tests:** a refused tombstone, a refused restore and a refused new
+   tombstone; the move test compares the whole row and the change counter.
+4. **The 500 body.** `PushController` and `PullController` wrap only the call
+   to `push()` / `pull()`: on any `Throwable` they `report()` it and answer a
+   bare 500, no message and no trace, whatever `app.debug` says
+   (`Http\Controllers\ServerError`). With `APP_DEBUG` on, the database's words
+   used to reach the phone inside `SyncFailed`'s previous exception.
+
+Every new test was run without its fix and failed.
 
 ## Done when
 

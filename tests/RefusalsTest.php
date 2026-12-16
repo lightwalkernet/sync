@@ -13,6 +13,7 @@ use Lightwalker\Sync\Events\SyncRecordRejected;
 use Lightwalker\Sync\Exceptions\SyncFailed;
 use Lightwalker\Sync\Server\SyncServer;
 use Lightwalker\Sync\SyncRole;
+use Lightwalker\Sync\SyncServiceProvider;
 use Lightwalker\Sync\Tests\Fixtures\Note;
 use Lightwalker\Sync\Tests\Fixtures\Notebook;
 use Lightwalker\Sync\Tests\Fixtures\Page;
@@ -37,6 +38,34 @@ beforeEach(function () {
  * What a database says when two writers wait on each other's locks.
  */
 const DEADLOCK_MESSAGE = 'Deadlock found when trying to get lock; try restarting transaction';
+
+/**
+ * The server's change counter: a refused record must not take a number.
+ */
+function serverSequence(): int
+{
+    return (int) DB::connection('server')->table('sync_sequence')->value('seq');
+}
+
+/**
+ * Another user's notebook on the server, and the user's own page in their own notebook, pushed
+ * from the phone and taken. Returns [their notebook's id, the page's id].
+ *
+ * @return array{string, string}
+ */
+function ownPageAndTheirNotebook(): array
+{
+    $theirs = test()->onServer(fn () => Notebook::create(['user_id' => 'user-2', 'title' => 'Theirs'])->id);
+
+    $id = test()->onClient('client_a', 'user-1', function () {
+        $page = Notebook::create(['title' => 'Mine'])->pages()->create(['position' => 1, 'body' => 'Mine']);
+        app(SyncClient::class)->push();
+
+        return $page->id;
+    });
+
+    return [$theirs, $id];
+}
 
 it('refuses a page pushed into another user\'s notebook', function () {
     Event::fake([SyncRecordRejected::class]);
@@ -73,24 +102,84 @@ it('refuses a page whose notebook does not exist with the same reason, so a push
 
 it('refuses moving the user\'s own page onto another user\'s notebook, and leaves the page as it was', function () {
     Event::fake([SyncRecordRejected::class]);
-    $theirs = $this->onServer(fn () => Notebook::create(['user_id' => 'user-2', 'title' => 'Theirs'])->id);
-
-    $id = $this->onClient('client_a', 'user-1', function () {
-        $page = Notebook::create(['title' => 'Mine'])->pages()->create(['position' => 1, 'body' => 'Mine']);
-        app(SyncClient::class)->push();
-
-        return $page->id;
-    });
-    $mine = storedRow('server', 'pages', $id)->notebook_id;
+    [$theirs, $id] = ownPageAndTheirNotebook();
+    $before = storedRow('server', 'pages', $id);
+    $sequence = serverSequence();
+    $this->travel(1)->minutes();
 
     $this->onClient('client_a', 'user-1', function () use ($id, $theirs) {
         Page::find($id)->update(['notebook_id' => $theirs, 'body' => 'Moved']);
         app(SyncClient::class)->push();
     });
 
-    expect(storedRow('server', 'pages', $id))
-        ->notebook_id->toBe($mine)
-        ->body->toBe('Mine');
+    expect(storedRow('server', 'pages', $id))->toEqual($before)
+        ->and(serverSequence())->toBe($sequence);
+    Event::assertDispatched(SyncRecordRejected::class, fn (SyncRecordRejected $event) => $event->id === $id
+        && $event->reason === SyncServer::REJECTED_REFUSED);
+});
+
+it('refuses a tombstone for the user\'s own page moved onto another user\'s notebook, and leaves the page as it was', function () {
+    Event::fake([SyncRecordRejected::class]);
+    [$theirs, $id] = ownPageAndTheirNotebook();
+    $before = storedRow('server', 'pages', $id);
+    $sequence = serverSequence();
+    $this->travel(1)->minutes();
+
+    $this->onClient('client_a', 'user-1', function () use ($id, $theirs) {
+        $page = Page::find($id);
+        $page->update(['notebook_id' => $theirs]);
+        $page->delete();
+        app(SyncClient::class)->push();
+    });
+
+    expect(storedRow('server', 'pages', $id))->toEqual($before)
+        ->and($before->deleted_at)->toBeNull()
+        ->and(serverSequence())->toBe($sequence);
+    Event::assertDispatched(SyncRecordRejected::class, fn (SyncRecordRejected $event) => $event->id === $id
+        && $event->reason === SyncServer::REJECTED_REFUSED);
+});
+
+it('refuses restoring the user\'s own page into another user\'s notebook, and leaves the tombstone as it was', function () {
+    Event::fake([SyncRecordRejected::class]);
+    [$theirs, $id] = ownPageAndTheirNotebook();
+
+    $this->onClient('client_a', 'user-1', function () use ($id) {
+        Page::find($id)->delete();
+        app(SyncClient::class)->push();
+    });
+    $before = storedRow('server', 'pages', $id);
+    $sequence = serverSequence();
+    $this->travel(1)->minutes();
+
+    $this->onClient('client_a', 'user-1', function () use ($id, $theirs) {
+        $page = Page::withTrashed()->find($id);
+        $page->notebook_id = $theirs;
+        $page->restore();
+        app(SyncClient::class)->push();
+    });
+
+    expect(storedRow('server', 'pages', $id))->toEqual($before)
+        ->and($before->deleted_at)->not->toBeNull()
+        ->and(serverSequence())->toBe($sequence);
+    Event::assertDispatched(SyncRecordRejected::class, fn (SyncRecordRejected $event) => $event->id === $id
+        && $event->reason === SyncServer::REJECTED_REFUSED);
+});
+
+it('refuses a new page that arrives already deleted in another user\'s notebook, and writes nothing', function () {
+    Event::fake([SyncRecordRejected::class]);
+    $theirs = $this->onServer(fn () => Notebook::create(['user_id' => 'user-2', 'title' => 'Theirs'])->id);
+    $sequence = serverSequence();
+
+    $id = $this->onClient('client_a', 'user-1', function () use ($theirs) {
+        $page = Page::create(['notebook_id' => $theirs, 'position' => 1]);
+        $page->delete();
+        app(SyncClient::class)->push();
+
+        return $page->id;
+    });
+
+    expect(storedRow('server', 'pages', $id))->toBeNull()
+        ->and(serverSequence())->toBe($sequence);
     Event::assertDispatched(SyncRecordRejected::class, fn (SyncRecordRejected $event) => $event->id === $id
         && $event->reason === SyncServer::REJECTED_REFUSED);
 });
@@ -254,4 +343,71 @@ it('skips a pulled row the phone\'s database refuses, writes the rest, and does 
     Event::assertDispatched(SyncRecordNotApplied::class, fn (SyncRecordNotApplied $event) => $event->id === $pages[2]
         && $event->type === 'pages'
         && $event->exception instanceof QueryException);
+});
+
+/**
+ * The user's notebook and three pages in it, made on the server.
+ *
+ * @return array<int, string> the pages' ids by position
+ */
+function threePagesOnTheServer(string $body = ''): array
+{
+    return test()->onServer(function () use ($body) {
+        $notebook = Notebook::create(['user_id' => 'user-1', 'title' => 'Mine']);
+
+        return collect([1, 2, 3])->mapWithKeys(fn (int $position) => [
+            $position => Page::create(['user_id' => 'user-1', 'notebook_id' => $notebook->id, 'position' => $position, 'body' => $body])->id,
+        ])->all();
+    });
+}
+
+it('fails the whole pulled page on a database error that is not an integrity constraint, and takes it all on the next run', function () {
+    Event::fake([SyncRecordNotApplied::class]);
+    threePagesOnTheServer();
+    $phone = DB::connection('client_a');
+    $phone->statement("CREATE TRIGGER fault BEFORE INSERT ON pages WHEN NEW.position = 2 BEGIN SELECT json_extract('not json', '$'); END");
+
+    expect(fn () => $this->onClient('client_a', 'user-1', fn () => app(SyncClient::class)->run()))
+        ->toThrow(QueryException::class);
+
+    expect($phone->table('pages')->count())->toBe(0)
+        ->and($phone->table('sync_cursors')->where('type', 'pages')->value('cursor'))->toBeNull()
+        ->and($phone->transactionLevel())->toBe(0);
+    Event::assertNotDispatched(SyncRecordNotApplied::class);
+
+    $phone->statement('DROP TRIGGER fault');
+    $report = $this->onClient('client_a', 'user-1', fn () => app(SyncClient::class)->run());
+
+    expect($phone->table('pages')->count())->toBe(3)
+        ->and($report->notApplied)->toBe(0);
+});
+
+it('leaves the phone able to commit after a full disk fails a pulled page', function () {
+    $file = tempnam(sys_get_temp_dir(), 'sync-full-disk-');
+    $connection = ['driver' => 'sqlite', 'database' => $file, 'prefix' => '', 'foreign_key_constraints' => true];
+    config(['database.connections.phone_on_disk' => $connection, 'database.connections.phone_on_disk_reader' => $connection]);
+
+    try {
+        foreach ([SyncServiceProvider::clientMigrationsPath(), __DIR__.'/Fixtures/migrations', __DIR__.'/Fixtures/child-migrations/both'] as $path) {
+            $this->migratePath('phone_on_disk', $path);
+        }
+
+        threePagesOnTheServer(str_repeat('A page long enough to fill the disk. ', 2000));
+        $phone = DB::connection('phone_on_disk');
+        $phone->statement('PRAGMA max_page_count = '.((int) $phone->selectOne('PRAGMA page_count')->page_count + 3));
+
+        expect(fn () => $this->onClient('phone_on_disk', 'user-1', fn () => app(SyncClient::class)->run()))
+            ->toThrow(PDOException::class);
+
+        expect($phone->transactionLevel())->toBe(0);
+
+        $phone->statement('PRAGMA max_page_count = 1073741823');
+        $phone->transaction(fn () => $phone->table('notebooks')->insert(['id' => 'written-afterwards', 'title' => 'Afterwards']));
+
+        expect(DB::connection('phone_on_disk_reader')->table('notebooks')->where('id', 'written-afterwards')->exists())->toBeTrue();
+    } finally {
+        DB::purge('phone_on_disk');
+        DB::purge('phone_on_disk_reader');
+        @unlink($file);
+    }
 });
