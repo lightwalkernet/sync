@@ -8,7 +8,7 @@ use InvalidArgumentException;
  * The registered sync types, in registration order. That order is pull order: a parent type is
  * registered before the types that reference it.
  *
- * @phpstan-type Definition array{type: string, model: class-string, scope: 'user'|'global', key: 'ulid'|'uuid', fields: list<string>, owner_key: string, pull_every: ?string}
+ * @phpstan-type Definition array{type: string, model: class-string, scope: 'user'|'global', key: 'ulid'|'uuid', fields: list<string>, owner_key: string, pull_every: ?string, seeding: bool}
  */
 class SyncRegistry
 {
@@ -32,7 +32,7 @@ class SyncRegistry
     protected array $models = [];
 
     /**
-     * @param  array<string, array{model: class-string, scope: string, key?: string, fields?: list<string>, pull_every?: string, owner_key?: string}>  $models
+     * @param  array<string, array{model: class-string, scope: string, key?: string, fields?: list<string>, pull_every?: string, owner_key?: string, seeding?: bool}>  $models
      *
      * @throws InvalidArgumentException
      */
@@ -56,6 +56,12 @@ class SyncRegistry
                 throw new InvalidArgumentException("Model [{$model}] is registered as both [{$this->models[$model]}] and [{$type}].");
             }
 
+            $seeding = (bool) ($definition['seeding'] ?? false);
+
+            if ($seeding && ($scope !== 'user' || ($definition['fields'] ?? []) === [])) {
+                throw new InvalidArgumentException("Sync type [{$type}] marks seeding but is pull-only: only a two-way type can.");
+            }
+
             $this->models[$model] = $type;
             $this->types[$type] = [
                 'type' => $type,
@@ -65,6 +71,7 @@ class SyncRegistry
                 'fields' => array_values($definition['fields'] ?? []),
                 'owner_key' => $definition['owner_key'] ?? 'user_id',
                 'pull_every' => $definition['pull_every'] ?? null,
+                'seeding' => $seeding,
             ];
         }
     }
@@ -153,6 +160,17 @@ class SyncRegistry
         $definition = $this->definition($this->typeFor($model));
 
         return $definition['scope'] === 'global' || $definition['fields'] === [];
+    }
+
+    /**
+     * Whether the type keeps the seeding mark: its rows say, on the client, when their unsent
+     * changes were all made inside `Sync::seeding()`, and the push says so to the server.
+     *
+     * @throws InvalidArgumentException
+     */
+    public function marksSeeding(string $model): bool
+    {
+        return $this->definition($this->typeFor($model))['seeding'];
     }
 
     /**

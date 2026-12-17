@@ -36,4 +36,29 @@ class SequenceCounter
 
         return (int) $connection->table('sync_sequence')->useWritePdo()->value('seq');
     }
+
+    /**
+     * Lock the counter, taking no number, until the caller's transaction ends.
+     *
+     * For a transaction that must lock a synced row before it writes: take this first. Every
+     * synced write takes the counter's lock before its row's (`reserve()` comes before the write),
+     * so a transaction that locked a row first and then waited for the counter could deadlock
+     * with one that holds the counter and waits for that row. The counter is then held for the
+     * whole transaction, so keep it short.
+     *
+     * @throws LogicException when called outside a transaction
+     * @throws RuntimeException when `sync_sequence` does not hold exactly one row
+     */
+    public function lock(Connection $connection): void
+    {
+        if ($connection->transactionLevel() === 0) {
+            throw new LogicException('The counter can only be locked inside a transaction.');
+        }
+
+        $rows = $connection->table('sync_sequence')->useWritePdo()->lockForUpdate()->get(['seq'])->count();
+
+        if ($rows !== 1) {
+            throw new RuntimeException("sync_sequence must hold exactly one row, found {$rows}. Run the sync server migration.");
+        }
+    }
 }

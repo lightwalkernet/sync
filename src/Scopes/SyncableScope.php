@@ -6,6 +6,7 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Scope;
 use Lightwalker\Sync\SequenceCounter;
+use Lightwalker\Sync\Sync;
 use Lightwalker\Sync\SyncRegistry;
 use Lightwalker\Sync\SyncRole;
 use LogicException;
@@ -30,9 +31,11 @@ class SyncableScope implements Scope
     public function extend(Builder $builder): void
     {
         $builder->macro('updateSynced', function (Builder $builder, array $values): int {
-            return SyncRole::current()->isServer()
-                ? $this->updateOnServer($builder, $values)
-                : $this->updateOnClient($builder, $values);
+            return match (SyncRole::current()) {
+                SyncRole::Server => $this->updateOnServer($builder, $values),
+                SyncRole::Client => $this->updateOnClient($builder, $values),
+                SyncRole::Off => $builder->update($values),
+            };
         });
     }
 
@@ -71,7 +74,8 @@ class SyncableScope implements Scope
     }
 
     /**
-     * Mark every matching row dirty and bump its revision in one update.
+     * Mark every matching row dirty and bump its revision in one update. A type that keeps the
+     * seeding mark sets it as a model write does (`Syncable::seedingMark()`).
      *
      * @param  Builder<Model>  $builder
      * @param  array<string, mixed>  $values
@@ -87,11 +91,19 @@ class SyncableScope implements Scope
         }
 
         $query = $builder->getQuery();
+        $grammar = $query->getGrammar();
+
+        $mark = match (true) {
+            ! app(SyncRegistry::class)->marksSeeding($model::class) => [],
+            ! Sync::isSeeding() => ['sync_seeded' => false],
+            default => ['sync_seeded' => $query->raw('CASE WHEN '.$grammar->wrap('sync_dirty').' THEN '.$grammar->wrap('sync_seeded').' ELSE TRUE END')],
+        };
 
         return $builder->update([
             ...$values,
+            ...$mark,
             'sync_dirty' => true,
-            'sync_rev' => $query->raw($query->getGrammar()->wrap('sync_rev').' + 1'),
+            'sync_rev' => $query->raw($grammar->wrap('sync_rev').' + 1'),
         ]);
     }
 }

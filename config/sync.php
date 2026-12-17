@@ -8,8 +8,9 @@ return [
     |--------------------------------------------------------------------------
     |
     | "server" assigns change numbers on every write. "client" tracks local
-    | changes for push. A missing value means "server": it must never give
-    | client behaviour by accident.
+    | changes for push. "off" does nothing: synced models write as plain
+    | ones, the endpoints answer 503 and the client does not run. A missing
+    | value means "server": it must never give client behaviour by accident.
     |
     */
 
@@ -27,6 +28,9 @@ return [
     | 'universals' => ['model' => UniversalItp::class, 'scope' => 'global', 'pull_every' => '1 day'],
     |
     | A "global" scope, or a "user" scope with no fields, is pull-only.
+    | 'seeding' => true keeps the seeding mark for a two-way type: rows its
+    | client writes inside Sync::seeding() do not replace a server row the
+    | phone has not seen. Give its client table $table->syncableSeedingMark().
     | 'key' => 'uuid' gives a type UUID keys instead of the default ULIDs;
     | create its table with $table->syncable('uuid'), or add the sync
     | columns to an existing table with $table->syncableColumns().

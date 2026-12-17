@@ -84,6 +84,8 @@ class SyncServiceProvider extends ServiceProvider
      *   the soft-delete tombstone. For a new table.
      * - `$table->syncableColumns()`: only the sync columns, plus `deleted_at` if the table lacks it.
      *   For a table that already exists with its own key.
+     * - `$table->syncableSeedingMark()`: the client-only `sync_seeded`, for a type that keeps the
+     *   seeding mark (`'seeding' => true`). On the client's table only; the server never reads it.
      */
     protected function registerBlueprintMacro(): void
     {
@@ -103,6 +105,11 @@ class SyncServiceProvider extends ServiceProvider
 
             $syncColumns($this);
             $this->softDeletes();
+        });
+
+        Blueprint::macro('syncableSeedingMark', function (): void {
+            /** @var Blueprint $this */
+            $this->boolean('sync_seeded')->default(false);
         });
 
         Blueprint::macro('syncableColumns', function () use ($syncColumns): void {

@@ -19,10 +19,11 @@ A small Laravel package that keeps a NativePHP app's local SQLite in sync with a
 
 ## Roles
 
-One package, two roles, chosen by config (`sync.role`):
+One package, three roles, chosen by config (`sync.role`):
 
 - **`server`**: in `itp-server`, the web build of `itp-app`, and the Cura program's web build. Assigns change numbers on every write and exposes the push/pull endpoints.
 - **`client`**: in the mobile build only. Tracks local changes, pushes and pulls.
+- **`off`**: sync does nothing. A synced model writes as a plain model does (no change number, no dirty mark, no counter), so its table needs none of the sync columns; `updateSynced()` is a plain update; `Route::sync()`'s endpoints answer a bare 503; `SyncClient` refuses to run, as it does in the server role. For a host that carries the package before its sync migration, or keeps sync switched off (the Cura programme's websites until Aaron turns it on). A missing role is still `server`.
 
 Server-role behaviour must run wherever server-side writes happen. If the web build edits a record, the phone has to see it, so the web build stamps change numbers too.
 
@@ -41,6 +42,7 @@ Server-role behaviour must run wherever server-side writes happen. If the web bu
 - `scope: global`: pull-only, same for every user. Pulled at most every `pull_every` (ITP universals: daily; Cura ingredients: weekly).
 - `fields`: server-side allowlist of what a client may write. Anything else in a push is dropped. An empty list makes a `user` type pull-only: the client never marks its rows dirty, and a push for it is rejected.
 - `owner_key` (`user` scope only, default `user_id`): the column the server filters and stamps with the token's user. ITP's `users` type uses `id`, so a user pulls only their own row. It must exist on the **server's** table; it need not exist on the client's.
+- `seeding` (default false, `user` types with fields only): the type keeps the **seeding mark** (below). A pull-only type with it throws when the registry is built.
 - `key` (default `ulid`): the primary key's kind, `ulid` or `uuid`. Any other value throws when the registry is built. ITP uses ULIDs. The Cura program uses UUIDs, because it calculates some ids (a UUIDv5 of a row's natural key) so that two devices creating the same row offline arrive at the same id.
 
 Models use the `Syncable` trait (a ULID or UUID key per the type's `key`, soft deletes, the hooks below), instead of `SoftDeletes`, `HasUlids` and `HasUuids`, never alongside them. It generates the key when a row is first saved, as `HasUlids` (a lowercase ULID) or `HasUuids` (a UUIDv7) would, and never replaces a key the host has already set. Pushed ids are validated as the type's kind; a UUID pushed to a ULID type, or the reverse, is rejected as malformed.
@@ -55,6 +57,16 @@ The owner check covers only the record's own id. Every other column is an opaque
 
 - Override it for **every column that points at another owned row**, whether or not the table has its own owner column: a day pointing at an enrolment as much as an entry pointing at a day. Query the parent with trashed rows included.
 - **Answer false for a parent that does not exist; never throw.** Anything a hook throws is a fault in the server's code: it fails the whole push, and the phone that sent it stops syncing until the server is fixed. A missing parent also gets the same answer as another user's, so a push cannot tell the two apart.
+
+### Rows a device makes for itself: the seeding mark
+
+A host whose devices make rows for themselves, with calculated ids (Cura: a day's rows from its template, a default schedule), must not let such a row replace one a person changed on the server meanwhile. Last write wins would do exactly that. A type opts in with `'seeding' => true`; its client table gets `$table->syncableSeedingMark()` (a client-only boolean, `sync_seeded`), and the code that makes or writes those rows runs inside `Sync::seeding(fn () => …)`.
+
+- **On the client**, for a type with the mark: a write inside the block to a new row, or to a row with nothing unsent, sets `sync_seeded`; a write inside it to a row already unsent leaves the mark as it is; any write outside the block clears it. `updateSynced()` marks the same way. "Already unsent" is read in the write's own statement (`CASE WHEN sync_dirty …`), so an acknowledgement landing in between cannot leave it out of date.
+- **The push** sends two more values per record of such a type: `seeded` (the mark) and `known_seq` (the `sync_seq` the phone holds for the row; null when it made the row). A type without the mark sends exactly what it always did.
+- **On the server**, after the owner check and before anything else: a marked record whose row exists with a `sync_seq` other than `known_seq` (or none known, or none on the server's row) is not written. It is acknowledged with `{id, sync_seq, row}`, `row` being the server's row as a pull sends it. A record without `seeded` (an older client) is unmarked. A record whose id is another user's row is still `not_found`, and no row is sent: a push never fetches someone else's row.
+- **The client** writes a returned `row` as it writes a pulled row (the local table's columns, without the client-only ones), clears `sync_dirty` and the mark, and fires `SyncRecordPulled`, but only if the row's `sync_rev` is still the one it pushed. If the row changed during the push, nothing of the answer is kept, not even its `sync_seq`, so the next push asks again from the number the phone last knew. The answer must carry the row: a pull running while a page seeds would skip the row (dirty) and move its cursor past the server's version for good.
+- **What a host must remember:** a new column needs nothing; a new table that seeds opts in and gets the column; new seeding code must run inside the block, or it behaves as last write wins.
 
 ### Writes must go through the model
 
@@ -84,6 +96,8 @@ A Blueprint macro, `$table->syncable()`, adds to every new synced table, identic
 
 For a table that already exists with its own ULID or UUID key, `$table->syncableColumns()` adds only `sync_seq`, `sync_dirty` and `sync_rev`, and `deleted_at` only if the table lacks it. Identical on MySQL and SQLite. (The Cura tables need this: they exist already, with UUID keys and soft deletes.)
 
+`$table->syncableSeedingMark()` adds the client-only `sync_seeded` (boolean, default false), for a type with `'seeding' => true`, on the client's table only. Neither of the other macros adds it.
+
 Plus one server table, `sync_sequence`, holding a single atomic counter, and one client table, `sync_cursors` (model type → last `sync_seq` pulled, last pull time). The package ships both migrations. The host loads the one for its role.
 
 ## Why server change numbers, not timestamps
@@ -104,19 +118,21 @@ The `UPDATE` takes a row lock on the counter. That lock is held until the write'
 - The cost is that all synced writes on the server are serialized on one row. That's fine at ITP's volume (a person's own writes, plus generation results).
 - Take the number as the **last statement before commit**, to keep the lock short. Never make an HTTP call or do slow work inside a synced write transaction.
 - On SQLite (tests, any server-role SQLite host) writes are already serialized by the database lock, and the same code is correct.
+- **Every synced write takes the counter's lock before its row's.** A model write reserves the number and then writes the row. A push locks the row (`FOR UPDATE`) to compare it, so its transaction locks the counter first (`SequenceCounter::lock()`, a `SELECT … FOR UPDATE` that takes no number) and holds it for the record. In the other order a push and a website write to the same row deadlock on MySQL: before this, `tests/LockOrderTest.php` saw 99 to 100 of 100 pushes deadlock against a website writing the row. Any new code that locks a synced row before writing it takes the counter first too.
 
 ## Push (client → server)
 
 1. Select dirty rows per user-scoped type, in batches (default 100), oldest first. Remember each row's `sync_rev`.
 2. `POST /sync/push` with `{type, records: [{id, ...fields, deleted}]}`.
-3. Server, per record, in a transaction: upsert by `id` within the user's scope (restore or soft-delete as needed), keep only allowlisted fields, stamp the next `sync_seq`. The owner key always comes from the token, even if it is allowlisted. Respond with `{id, sync_seq}` per record.
+3. Server, per record, in a transaction that locks the counter first (*How the counter is taken*): upsert by `id` within the user's scope (restore or soft-delete as needed), keep only allowlisted fields, stamp the next `sync_seq`. The owner key always comes from the token, even if it is allowlisted. Respond with `{id, sync_seq}` per record.
    - A record whose `id` belongs to another user's row is **rejected** (`rejected: [{id, reason: "not_found"}]`), the same answer a probe for a missing id would get.
    - A record the model's `acceptsSyncPush()` refuses is rejected as `refused`, and nothing is written.
    - A record the database refuses (`QueryException`), or whose write deadlocks (`DeadlockException`: the row write runs in a transaction inside the record's own, and there Laravel raises a deadlock as that, not as a `QueryException`), is rejected as `invalid` and passed to `report()`. The database's message is never sent back. The other records go on: one bad record must not stop a phone syncing. Any other exception is a fault in the server's code and fails the whole request with a bare 500 (see *API surface*). A lost connection mostly escapes as a `PDOException` (Laravel's rollback on the dead connection throws it), so it answers 500 too and the batch is offered again; nothing is lost either way.
    - For every rejection the client keeps the row dirty and fires `SyncRecordRejected` with the reason (`SyncServer::REJECTED_*`). The row is offered again on every run, and while it is dirty the server's version is not pulled over it.
    - **`refused` is not always permanent.** A child is refused in the run its parent was turned away (the parent is not on the server yet), and taken on the next once the parent is. A host must not give up on a first `refused`, nor on a first `invalid` (a deadlock is `invalid` once).
    - **A tombstone for a row whose parent is gone from the server is refused for good.** The hook sees the model before the delete, so it cannot tell a tombstone from an edit, and the missing parent makes it answer false. It matters only if a server hard-deletes a parent; soft-deleted parents are found, because the hook asks with trashed rows.
-4. Client, per acknowledged record: store `sync_seq`; clear `sync_dirty` **only if** `sync_rev` still equals the remembered value. Otherwise it changed during the push and stays dirty for the next round.
+   - A record marked as seeding's alone that the server's row stands over is acknowledged with that row (*Rows a device makes for itself*).
+4. Client, per acknowledged record: store `sync_seq`; clear `sync_dirty` **only if** `sync_rev` still equals the remembered value. Otherwise it changed during the push and stays dirty for the next round. An acknowledgement carrying a row is applied whole or not at all, by the same revision check.
 5. Push is idempotent. Re-sending a record after a crash produces the same end state: an unchanged record is not saved again and keeps its `sync_seq`.
 6. Each batch starts after the last key of the one before, so a row that stays dirty is offered once per run, never in a loop. Types are pushed in registration order, parents first.
 
@@ -127,7 +143,7 @@ Records travel as **raw column values**, exactly as the database stores them, in
 ## Pull (server → client)
 
 1. `GET /sync/pull?type=itps&after={cursor}&limit=200`.
-2. Server returns rows with `sync_seq > cursor`, ordered by `sync_seq` (user-scoped: the user's rows only; tombstones included), plus `next_cursor` and `has_more`. The client-only columns (`sync_dirty`, `sync_rev`) are never sent.
+2. Server returns rows with `sync_seq > cursor`, ordered by `sync_seq` (user-scoped: the user's rows only; tombstones included), plus `next_cursor` and `has_more`. The client-only columns (`sync_dirty`, `sync_rev`, `sync_seeded`) are never sent.
 3. Client applies each row in a transaction. Upsert, or soft-delete for tombstones. **Skip any row that is locally dirty**: the local change will be pushed and win. Ignore columns the local table doesn't have: an older app version on an older schema must still apply pulls from a newer server. Each row is written in its own savepoint: a row the local database refuses with **an integrity-constraint error** (SQLSTATE class 23, e.g. a clash on a unique index under another id) is skipped, the page still commits and the cursor moves past it, and `SyncRecordNotApplied` announces it after the commit (`SyncReport::$notApplied` counts them). It is not fetched again until it changes on the server. Every other database error (a full disk, an I/O fault, a schema fault, a locked database) fails the page: nothing of it is written, the cursor stays, and the next run offers it again. A failed page always leaves the connection at the transaction level it started at: on a full disk SQLite ends the whole transaction itself, and without that rollback no later write on the connection would commit.
 4. Advance the cursor only after the page is committed. Loop while `has_more`.
 5. Fire `SyncRecordPulled` (type, model, wasDeleted) after commit, for app-side work like audio downloads.
@@ -154,7 +170,7 @@ One run at a time, using a cache lock. Failures back off and retry. Sync never b
 
 - A route macro, `Route::sync()`, registers `POST /sync/push` and `GET /sync/pull` (named `sync.push` / `sync.pull`) under whatever prefix and middleware the host app chooses (ITP: `api.` + `auth:sanctum`).
 - Validation, the field allowlist, user scoping and rate limiting (`sync.server.requests_per_minute` per user) are handled by the package.
-- Responses are `{"data": {...}}`: push returns `{type, records, rejected}`, pull returns `{type, records, next_cursor, has_more}`. The client reads only `data`, so a host may add keys around it.
+- Responses are `{"data": {...}}`: push returns `{type, records, rejected}` (a record `{id, sync_seq}`, with `row` when a seeded record was stood over), pull returns `{type, records, next_cursor, has_more}`. In the off role both answer a bare 503. The client reads only `data`, so a host may add keys around it.
 - When the server's sync work throws, the endpoint reports the exception and answers a **bare 500**, no message and no trace, whatever `app.debug` says (`Http\Controllers\ServerError`): a message can carry the database's words and another person's values. Validation and authentication answer as Laravel does.
 
 ## Client transport
@@ -181,6 +197,9 @@ One run at a time, using a cache lock. Failures back off and retry. Sync never b
   - sign-out wipe
 - Refusals (`tests/RefusalsTest.php`, `.ai/specs/refusals-and-child-tables.md`): `acceptsSyncPush()` refusing a record pointing at another user's row, and one pointing at a row that does not exist, with the same reason; a database error and a `DeadlockException` each rejecting one record while the rest are acknowledged and the run goes on to pull; the database's message never sent; any other exception still failing the request; a pulled row the client's database refuses being skipped once and not fetched again.
 - Server errors (`tests/ServerErrorsTest.php`): with `app.debug` on, a planted message never reaches the body of the bare 500, the exception is reported, and validation and authentication answer as before. The pull's faults (`tests/RefusalsTest.php`): a database error that is not a constraint fails the whole page and the next run takes it all; a full disk on a file database leaves the connection at level 0, able to commit.
+- The off role (`tests/OffRoleTest.php`): create, update, delete, restore, increment and `updateSynced()` on a table with no sync columns and no counter; both endpoints a bare 503; the client refusing to run.
+- The lock order (`tests/LockOrderTest.php`, MySQL only, skipped without one): a push and a website write to the same row, a hundred times each in two processes, with no deadlock on either side.
+- The seeding mark (`tests/SeedingMarkTest.php`, its fixture type registered by `TestCase::setUpSeedingType()`): the mark set, kept and cleared on the client; a seeded row not replacing a changed server row, nor undoing a change to a row the phone had seen, nor deleting a newer row; a marked record taken when the server's row is the one the phone saw or there is none; a person's change and the same weigh-in from two phones still last write wins; a returned row not applied over a row that changed during the push; the returned row filtered as a pull; another user's id answered `not_found` with no row; a type without the mark and an older client's record pushing as before.
 - Child tables (`tests/ChildTypesTest.php`): an owner column on the server's table only, with creates, edits, tombstones and two phones crossing over it. Their fixture types are registered by `TestCase::setUpChildTypes()` in those tests alone.
 
 ## Open questions

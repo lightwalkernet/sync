@@ -103,6 +103,7 @@ class SyncClient
             $model = $this->newModel($definition);
             $key = $model->getKeyName();
             $deletedAt = $model->getDeletedAtColumn();
+            $marksSeeding = $definition['seeding'];
             $after = null;
 
             do {
@@ -124,9 +125,13 @@ class SyncClient
                     ...Arr::only($row, $definition['fields']),
                     'id' => $row[$key],
                     'deleted' => $row[$deletedAt] !== null,
+                    ...($marksSeeding ? [
+                        'seeded' => (bool) $row['sync_seeded'],
+                        'known_seq' => $row['sync_seq'] === null ? null : (int) $row['sync_seq'],
+                    ] : []),
                 ])->all());
 
-                $acknowledged += $this->applyAcknowledgements($model, $response['records'], $rows->pluck('sync_rev', $key)->all());
+                $acknowledged += $this->applyAcknowledgements($type, $definition, $model, $response['records'], $rows->pluck('sync_rev', $key)->all());
 
                 foreach ($response['rejected'] as $rejection) {
                     event(new SyncRecordRejected($type, $rejection['id'], $rejection['reason']));
@@ -211,21 +216,55 @@ class SyncClient
      * Store each acknowledged `sync_seq`, and clear `sync_dirty` only where the row's revision is
      * still the one that was pushed. A row edited during the push stays dirty for the next one.
      *
-     * @param  list<array{id: string, sync_seq: int}>  $acknowledgements
+     * An acknowledgement that carries the server's row (a record marked as seeding's alone, which
+     * the server's row stood over) is written as a pulled row is, through the same columns, and
+     * announced as one, but only where the row's revision is still the one that was pushed.
+     * Otherwise nothing of it is kept, not even its `sync_seq`: the row changed on the phone
+     * since, and the next push asks again from the number the phone last knew.
+     *
+     * @param  Definition  $definition
+     * @param  list<array{id: string, sync_seq: int, row?: array<string, mixed>}>  $acknowledgements
      * @param  array<string, int>  $pushedRevisions
      */
-    protected function applyAcknowledgements(Model $model, array $acknowledgements, array $pushedRevisions): int
+    protected function applyAcknowledgements(string $type, array $definition, Model $model, array $acknowledgements, array $pushedRevisions): int
     {
         $connection = $model->getConnection();
+        $key = $model->getKeyName();
 
-        $connection->transaction(function () use ($connection, $model, $acknowledgements, $pushedRevisions): void {
+        $taken = $connection->transaction(function () use ($connection, $definition, $model, $key, $acknowledgements, $pushedRevisions): array {
+            $taken = [];
+
             foreach ($acknowledgements as $acknowledgement) {
-                $row = fn () => $connection->table($model->getTable())->where($model->getKeyName(), $acknowledgement['id']);
+                $row = fn () => $connection->table($model->getTable())->where($key, $acknowledgement['id']);
+                $unchanged = fn () => $row()->where('sync_rev', $pushedRevisions[$acknowledgement['id']] ?? -1);
 
-                $row()->update(['sync_seq' => $acknowledgement['sync_seq']]);
-                $row()->where('sync_rev', $pushedRevisions[$acknowledgement['id']] ?? -1)->update(['sync_dirty' => false]);
+                if (! isset($acknowledgement['row'])) {
+                    $row()->update(['sync_seq' => $acknowledgement['sync_seq']]);
+                    $unchanged()->update(['sync_dirty' => false]);
+
+                    continue;
+                }
+
+                $server = Arr::except(Arr::only($acknowledgement['row'], $this->pulledColumns($connection, $model->getTable())), [$key]);
+
+                $written = $unchanged()->update([
+                    ...$server,
+                    'sync_seq' => $acknowledgement['sync_seq'],
+                    'sync_dirty' => false,
+                    ...($definition['seeding'] ? ['sync_seeded' => false] : []),
+                ]);
+
+                if ($written === 1) {
+                    $taken[] = [...$server, $key => $acknowledgement['id']];
+                }
             }
+
+            return $taken;
         });
+
+        foreach ($taken as $row) {
+            event(new SyncRecordPulled($type, $model->newFromBuilder($row), ($row[$model->getDeletedAtColumn()] ?? null) !== null));
+        }
 
         return count($acknowledgements);
     }
@@ -256,7 +295,7 @@ class SyncClient
     {
         $connection = $model->getConnection();
         $key = $model->getKeyName();
-        $columns = array_values(array_diff($this->localColumns($connection, $model->getTable()), SyncServer::CLIENT_ONLY_COLUMNS));
+        $columns = $this->pulledColumns($connection, $model->getTable());
 
         $level = $connection->transactionLevel();
 
@@ -353,6 +392,17 @@ class SyncClient
         }
 
         return Carbon::parse($pulledAt)->add(CarbonInterval::make($definition['pull_every']))->isFuture();
+    }
+
+    /**
+     * The columns a row from the server writes on the phone: the local table's own, without the
+     * client-only ones. Others the server sends (a newer schema's, a server-only owner) are left.
+     *
+     * @return list<string>
+     */
+    protected function pulledColumns(Connection $connection, string $table): array
+    {
+        return array_values(array_diff($this->localColumns($connection, $table), SyncServer::CLIENT_ONLY_COLUMNS));
     }
 
     /**

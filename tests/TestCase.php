@@ -12,6 +12,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Route;
 use Lightwalker\Sync\SyncServiceProvider;
+use Lightwalker\Sync\Tests\Fixtures\Entry;
 use Lightwalker\Sync\Tests\Fixtures\LibraryItem;
 use Lightwalker\Sync\Tests\Fixtures\Note;
 use Lightwalker\Sync\Tests\Fixtures\Notebook;
@@ -132,6 +133,28 @@ abstract class TestCase extends Orchestra
         }
 
         $this->migratePath('server', __DIR__.'/Fixtures/child-migrations/server');
+    }
+
+    /**
+     * Register the fixture type that keeps the seeding mark after the existing ones, and make its
+     * table: on the server and both phones, then the mark on the phones and a server-only column
+     * on the server. Call it after `setUpSyncScenario()`. Only the seeding tests call it.
+     */
+    protected function setUpSeedingType(): void
+    {
+        config([
+            'sync.models.entries' => ['model' => Entry::class, 'scope' => 'user', 'key' => 'uuid', 'fields' => ['title', 'done', 'body'], 'seeding' => true],
+        ]);
+
+        foreach (['server', 'client_a', 'client_b'] as $connection) {
+            $this->migratePath($connection, __DIR__.'/Fixtures/seeding-migrations/both');
+        }
+
+        foreach (['client_a', 'client_b'] as $connection) {
+            $this->migratePath($connection, __DIR__.'/Fixtures/seeding-migrations/client');
+        }
+
+        $this->migratePath('server', __DIR__.'/Fixtures/seeding-migrations/server');
     }
 
     /**

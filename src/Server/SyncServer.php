@@ -6,6 +6,7 @@ use Illuminate\Database\DeadlockException;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Arr;
+use Lightwalker\Sync\SequenceCounter;
 use Lightwalker\Sync\SyncRegistry;
 
 /**
@@ -21,7 +22,7 @@ class SyncServer
     /**
      * Columns that only mean something on the client.
      */
-    public const CLIENT_ONLY_COLUMNS = ['sync_dirty', 'sync_rev'];
+    public const CLIENT_ONLY_COLUMNS = ['sync_dirty', 'sync_rev', 'sync_seeded'];
 
     /**
      * A rejected record's reason: its id is someone else's row. A missing row would get the same.
@@ -59,7 +60,7 @@ class SyncServer
             ->get();
 
         $records = $rows->take($limit)
-            ->map(fn (object $row): array => Arr::except((array) $row, self::CLIENT_ONLY_COLUMNS))
+            ->map(fn (object $row): array => $this->outgoing((array) $row))
             ->values()
             ->all();
 
@@ -84,11 +85,19 @@ class SyncServer
      *   values. A deadlock is a `DeadlockException`, not a `QueryException`, when it happens in
      *   the row write (a transaction inside the record's own).
      * - Re-sending an already applied record changes nothing and returns the same `sync_seq`.
+     * - A record the phone marked as seeding's alone (a type with `'seeding' => true`) does not
+     *   replace a server row other than the one the phone last saw (`known_seq`), or one the
+     *   phone never saw. Nothing is written; the record is acknowledged with the server's row,
+     *   as a pull would send it, for the phone to take. The owner check comes first, so a push
+     *   never fetches someone else's row.
+     * - Each record's transaction locks the change counter before it locks the row, the order
+     *   every other synced write takes them in, so a push never deadlocks with the website
+     *   writing the same row. The counter is held for the record's whole transaction.
      *
      * Anything else thrown is a fault in the server's code and fails the whole request.
      *
-     * @param  list<array<string, mixed>>  $records  `id`, optional `deleted`, and field values
-     * @return array{records: list<array{id: string, sync_seq: int}>, rejected: list<array{id: string, reason: string}>}
+     * @param  list<array<string, mixed>>  $records  `id`, optional `deleted`, `seeded` and `known_seq`, and field values
+     * @return array{records: list<array{id: string, sync_seq: int, row?: array<string, mixed>}>, rejected: list<array{id: string, reason: string}>}
      */
     public function push(string $type, string|int $userId, array $records): array
     {
@@ -105,9 +114,15 @@ class SyncServer
                 $outcome = self::REJECTED_INVALID;
             }
 
-            is_int($outcome)
-                ? $result['records'][] = ['id' => (string) $record['id'], 'sync_seq' => $outcome]
-                : $result['rejected'][] = ['id' => (string) $record['id'], 'reason' => $outcome];
+            $result[is_string($outcome) ? 'rejected' : 'records'][] = match (true) {
+                is_int($outcome) => ['id' => (string) $record['id'], 'sync_seq' => $outcome],
+                is_string($outcome) => ['id' => (string) $record['id'], 'reason' => $outcome],
+                default => [
+                    'id' => (string) $record['id'],
+                    'sync_seq' => (int) $outcome->getAttribute('sync_seq'),
+                    'row' => $this->outgoing($outcome->getAttributes()),
+                ],
+            };
         }
 
         return $result;
@@ -116,19 +131,27 @@ class SyncServer
     /**
      * @param  Definition  $definition
      * @param  array<string, mixed>  $record
-     * @return int|string the row's `sync_seq`, or the reason the record is rejected
+     * @return int|string|Model the row's `sync_seq`; the reason the record is rejected; or the
+     *                          server's row, which stands over a record marked as seeding's alone
      */
-    protected function applyPushedRecord(array $definition, string|int $userId, array $record): int|string
+    protected function applyPushedRecord(array $definition, string|int $userId, array $record): int|string|Model
     {
         $prototype = $this->newModel($definition);
         $ownerKey = $definition['owner_key'];
 
-        return $prototype->getConnection()->transaction(function () use ($definition, $prototype, $ownerKey, $userId, $record): int|string {
+        return $prototype->getConnection()->transaction(function () use ($definition, $prototype, $ownerKey, $userId, $record): int|string|Model {
+            // the counter's lock before the row's, as every other synced write takes them
+            app(SequenceCounter::class)->lock($prototype->getConnection());
+
             /** @var Model|null $existing */
             $existing = $prototype->newQueryWithoutScopes()->whereKey($record['id'])->lockForUpdate()->first();
 
             if ($existing !== null && (string) $existing->getAttribute($ownerKey) !== (string) $userId) {
                 return self::REJECTED_NOT_FOUND;
+            }
+
+            if ($existing !== null && $this->standsOverSeeding($definition, $record, $existing)) {
+                return $existing;
             }
 
             $writable = array_values(array_diff($definition['fields'], [$ownerKey, $prototype->getKeyName()]));
@@ -164,6 +187,39 @@ class SyncServer
 
             return (int) $model->getAttribute('sync_seq');
         });
+    }
+
+    /**
+     * Whether the server's row stands over a pushed record: the type keeps the seeding mark, the
+     * record says its changes were all seeding's, and the server's row is not the one the phone
+     * last saw. A row the phone never saw (no `known_seq`), or one the server never numbered,
+     * counts as not seen. A record without the mark, as an older client sends, is unmarked.
+     *
+     * @param  Definition  $definition
+     * @param  array<string, mixed>  $record
+     */
+    protected function standsOverSeeding(array $definition, array $record, Model $existing): bool
+    {
+        if (! $definition['seeding'] || ! filter_var($record['seeded'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+            return false;
+        }
+
+        $known = $record['known_seq'] ?? null;
+        $current = $existing->getAttribute('sync_seq');
+
+        return $known === null || $current === null || (int) $known !== (int) $current;
+    }
+
+    /**
+     * A row as it leaves the server, in a pull or in a push's answer: raw column values, without
+     * the client-only columns.
+     *
+     * @param  array<string, mixed>  $row
+     * @return array<string, mixed>
+     */
+    protected function outgoing(array $row): array
+    {
+        return Arr::except($row, self::CLIENT_ONLY_COLUMNS);
     }
 
     /**

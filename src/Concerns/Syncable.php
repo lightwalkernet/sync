@@ -3,15 +3,18 @@
 namespace Lightwalker\Sync\Concerns;
 
 use Closure;
+use Illuminate\Database\Connection;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Concerns\HasUniqueStringIds;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Database\Query\Expression;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
 use Lightwalker\Sync\Scopes\SyncableScope;
 use Lightwalker\Sync\SequenceCounter;
+use Lightwalker\Sync\Sync;
 use Lightwalker\Sync\SyncRegistry;
 use Lightwalker\Sync\SyncRole;
 use LogicException;
@@ -22,7 +25,10 @@ use LogicException;
  *
  * - Server role: the write and the next `sync_seq` from the counter share one transaction.
  * - Client role: the row is marked `sync_dirty` and its `sync_rev` is bumped in the database,
- *   unless the type is pull-only.
+ *   unless the type is pull-only. A type that keeps the seeding mark also sets `sync_seeded`
+ *   (see `Sync::seeding()`).
+ * - Off role: nothing is stamped. The model writes as a plain model does, and its table needs
+ *   none of the sync columns.
  *
  * Not stamped: query-builder writes (`Model::query()->update()`, `insert()`, `upsert()`, builder
  * `delete()`, `DB::table()`). Use `updateSynced()` for batch updates. `forceDelete()` removes the
@@ -118,6 +124,7 @@ trait Syncable
         $this->mergeCasts([
             'sync_seq' => 'integer',
             'sync_dirty' => 'boolean',
+            'sync_seeded' => 'boolean',
         ]);
     }
 
@@ -204,9 +211,15 @@ trait Syncable
      */
     protected function writeSynced(Closure $write): mixed
     {
+        $role = SyncRole::current();
+
+        if ($role->isOff()) {
+            return $write([]);
+        }
+
         $connection = $this->getConnection();
 
-        if (SyncRole::current()->isServer()) {
+        if ($role->isServer()) {
             return $connection->transaction(fn () => $write($this->stampSyncColumns([
                 'sync_seq' => app(SequenceCounter::class)->reserve($connection),
             ])));
@@ -217,6 +230,7 @@ trait Syncable
         }
 
         $stamped = $this->stampSyncColumns([
+            ...$this->seedingMark($connection),
             'sync_dirty' => true,
             'sync_rev' => $this->exists
                 ? $connection->raw($connection->getQueryGrammar()->wrap('sync_rev').' + 1')
@@ -226,17 +240,52 @@ trait Syncable
         try {
             return $write($stamped);
         } finally {
-            $this->refreshSyncRev();
+            $this->refreshStampedColumns();
         }
     }
 
     /**
+     * The seeding mark for this write, for a type that keeps it: set by a write inside
+     * `Sync::seeding()` to a new row or a row with nothing unsent, left as it is by one to a row
+     * already unsent, cleared by any write outside the block.
+     *
+     * "Already unsent" is read in the same statement as the write, so a push acknowledged in the
+     * meantime cannot leave it out of date. It comes before `sync_dirty` in the update: MySQL
+     * reads a column assigned earlier in the same `SET` as its new value.
+     *
+     * @return array<string, mixed>
+     */
+    protected function seedingMark(Connection $connection): array
+    {
+        if (! app(SyncRegistry::class)->marksSeeding(static::class)) {
+            return [];
+        }
+
+        if (! Sync::isSeeding()) {
+            return ['sync_seeded' => false];
+        }
+
+        if (! $this->exists) {
+            return ['sync_seeded' => true];
+        }
+
+        $grammar = $connection->getQueryGrammar();
+
+        return ['sync_seeded' => $connection->raw('CASE WHEN '.$grammar->wrap('sync_dirty').' THEN '.$grammar->wrap('sync_seeded').' ELSE TRUE END')];
+    }
+
+    /**
+     * Set the stamped columns on the model, after its other attributes and in the order given, so
+     * an update assigns them in that order.
+     *
      * @param  array<string, mixed>  $columns
      * @return array<string, mixed>
      */
     protected function stampSyncColumns(array $columns): array
     {
         foreach ($columns as $column => $value) {
+            unset($this->attributes[$column]);
+
             $this->setAttribute($column, $value);
         }
 
@@ -244,25 +293,36 @@ trait Syncable
     }
 
     /**
-     * Replace an in-SQL `sync_rev` increment with the value the database now holds.
+     * Replace each stamp written as SQL (the `sync_rev` increment, the seeding mark on a row that
+     * exists) with the value the database now holds.
      */
-    protected function refreshSyncRev(): void
+    protected function refreshStampedColumns(): void
     {
-        if (! ($this->attributes['sync_rev'] ?? null) instanceof Expression) {
+        $columns = array_keys(array_filter(
+            Arr::only($this->attributes, ['sync_rev', 'sync_seeded']),
+            fn (mixed $value): bool => $value instanceof Expression,
+        ));
+
+        if ($columns === []) {
             return;
         }
 
-        $revision = (int) $this->newQueryWithoutScopes()
+        $stored = (array) $this->newQueryWithoutScopes()
             ->useWritePdo()
             ->whereKey($this->getKey())
-            ->value('sync_rev');
+            ->toBase()
+            ->first($columns);
 
-        $this->attributes['sync_rev'] = $revision;
+        foreach ($columns as $column) {
+            $value = $column === 'sync_rev' ? (int) $stored[$column] : $stored[$column];
 
-        if (array_key_exists('sync_rev', $this->changes)) {
-            $this->changes['sync_rev'] = $revision;
+            $this->attributes[$column] = $value;
+
+            if (array_key_exists($column, $this->changes)) {
+                $this->changes[$column] = $value;
+            }
+
+            $this->syncOriginalAttribute($column);
         }
-
-        $this->syncOriginalAttribute('sync_rev');
     }
 }
