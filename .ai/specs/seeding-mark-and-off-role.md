@@ -4,6 +4,8 @@ Written 17 December 2026 by Claude from Aaron's brief, for whoever builds: Polys
 
 **Status: built, 17 December 2026**, in one commit with this file and `.ai/rules/sync.md` brought up to date. The suite went from 156 to 179 tests, all green; none of the 156 was edited (the MySQL connection helper moved from `tests/KeyTypesTest.php` to `tests/Pest.php` so the lock-order test can share it). Pint clean. Nothing pushed; no consumer updated. ITP needs no edit: its role is still `server` by default, and a type that does not ask for the mark pushes and is answered exactly as before.
 
+**Fable's review, 18 December 2026:** three faults in `294e45e`, all reproduced, fixed in one follow-up commit (*4. Fable's review of 294e45e*, below). The suite went from 179 to 188 tests, all green; none of the 179 was edited (`tests/LockOrderTest.php`'s opening comment now names the batch update too). Pint clean. Nothing pushed; no consumer updated; ITP needs no edit.
+
 ## 1. A third role, `off`
 
 **Why.** The Cura programme's core will carry the package and its models the trait before the sync migration has run anywhere, and its websites will run with sync switched off until Aaron turns it on (curaprogram `phone-sync.md`, sections 12 to 14). In the server role a synced model needs the sync columns and the counter on every write; in the client role it marks rows dirty. Neither is "as today".
@@ -51,6 +53,42 @@ Written 17 December 2026 by Claude from Aaron's brief, for whoever builds: Polys
 - A marked record whose id is another user's row answers `not_found`, with no row and nothing of that row in the response.
 - A type without the mark sends exactly the keys it always did, inside the block or not, and last write wins; a record with no mark, as an older client sends, is unmarked.
 - The registry refuses the mark on a pull-only type.
+
+## 4. Fable's review of 294e45e
+
+### A returned row the phone's database refuses
+
+**The fault.** The acknowledgements were written in one transaction with no savepoints. A returned row the phone's database refused (a clash on a unique index under another id) threw out of `SyncClient::run()`: the batch's other acknowledgements were lost, the pull never ran, and the same push failed the same way on every run after, so the phone stopped syncing.
+
+**The change.** `SyncClient::applyAcknowledgements()` writes each returned row in its own savepoint, as `writePage()` writes a pulled row. On an integrity-constraint error (SQLSTATE class 23) that record is skipped, the other acknowledgements are kept, the run goes on to the pull, and `SyncRecordNotApplied` fires after the commit with `returned` true (a new property, false for a pulled row). The phone's row keeps everything it had, still unsent, and is offered again on the next run. Decided by Aaron, 18 December: a returned row the phone refuses stays unsent and is retried each run. On any other error the connection is rolled back to the transaction level it started at and the error is rethrown, as a failed pulled page is.
+
+**Tests** (`tests/SeedingMarkTest.php`). A real unique index on the phone's table, and another row already holding the value: the batch's other record is acknowledged, the refused row keeps its own values, unsent and still marked, the pull runs (a row made on the website arrives), the connection is at level 0, the event fires once with `returned`, and three runs in a row do not throw. A full disk on a file database: the run throws, the connection is at level 0 and the row is unchanged and unsent; with room again the next run takes the server's row.
+
+**Checked.** Before the change the clash test failed with the `UniqueConstraintViolationException` thrown out of `run()`. The full-disk test passed before the change too: the old code had no savepoint, so its single transaction rolled back cleanly. It guards the rollback the change brings with it: with that rollback taken out, it fails with the connection left at transaction level 2.
+
+### Stamped columns dropped when the instance is out of date
+
+**The fault.** `stampSyncColumns()` set each stamp as an attribute, and Eloquent writes only attributes that differ from the instance's original. An instance read before an acknowledgement, a returned row or seeding wrote the row held an out-of-date original, so a stamp equal to it was left out: a person's save left the row clean (never pushed), or kept a seeding mark it should have lost.
+
+**The change.** `stampSyncColumns()` forgets each stamped column's original, so the update always writes it.
+
+**Tests.** One for each of Fable's three cases (`tests/SeedingMarkTest.php`): a person's change saved through an instance read before seeding marked the row clears the mark; seeding writing through an instance read before a returned row landed marks the row unsent; a person's change saved through an instance read before an acknowledgement landed marks the row unsent. What must not change: a save with nothing changed writes nothing and leaves the row clean, also through an instance read before an acknowledgement (`tests/ClientStampingTest.php`); after a write that throws, the instance is left usable, on the client (`tests/ClientStampingTest.php`) and the server (`tests/ServerStampingTest.php`).
+
+**Checked.** The three cases each failed before the change. The three guards passed before and after: they guard what the change must not break.
+
+**What a host sees.** On a client save, `getChanges()` and `wasChanged()` now always list `sync_dirty`, `sync_rev` and, for a type with the mark, `sync_seeded`; inside an `updating` listener so do `isDirty()` and `getDirty()`. Before, `sync_rev` was always among them and the other two only when they differed from the instance's original. `isDirty()` before a save is unchanged, and a save with nothing changed still does nothing. On the server `sync_seq` was always among them.
+
+### `updateSynced()` on the server deadlocks against a push
+
+**The fault.** On the server `updateSynced()` locked its rows (`FOR UPDATE`) and then reserved from the counter: the order part 2 removed from the push. Against a website write of the same row (counter, then row) it deadlocked on MySQL.
+
+**The change.** It takes `SequenceCounter::lock()` first, inside its transaction, before the rows' `lockForUpdate()`.
+
+**Test** (`tests/LockOrderTest.php`, MySQL). A second case that calls the real `CheckedNote::query()->whereKey($id)->updateSynced(...)` a hundred times while the website writer writes the same row a hundred times: every update applied, no deadlock on either side. **Before the change:** 100, 99 and 100 of the 100 batch updates deadlocked in three runs, the website's writes never. **After it:** none, in each of three runs.
+
+**The other server write paths**, each checked for the order it takes: a model's insert, update, soft delete, restore, increment and decrement (`Syncable::writeSynced()`): counter (reserve), then the row. A push (`SyncServer::applyPushedRecord()`): counter (`lock()`), then the row's `FOR UPDATE`, then the model's write (reserve). `updateSynced()`: now counter (`lock()`), rows, reserve. `forceDelete()`: not numbered, takes no counter. A pull: reads only. None other locks a row before the counter.
+
+**Rules added** (`.ai/rules/sync.md`, *How the counter is taken*): a host transaction that locks or builder-writes a synced row before a numbered write takes the counter first; the push hooks run while the counter is held, so they must be quick and indexed; a server row never numbered always stands and is acknowledged with `sync_seq` 0, harmless once the backfill has numbered every row.
 
 ## How each new test was checked
 

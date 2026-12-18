@@ -40,7 +40,13 @@ class SyncableScope implements Scope
     }
 
     /**
-     * Lock the matching rows, reserve one change number per row and give each row its own, in key order.
+     * Lock the counter, then the matching rows, reserve one change number per row and give each
+     * row its own, in key order.
+     *
+     * The counter is locked first (`SequenceCounter::lock()`, which takes no number) because every
+     * other server write takes it before its row: a model write reserves and then writes, and a
+     * push locks the counter and then the row. Locking the rows first and then waiting for the
+     * counter deadlocks on MySQL against a website write of the same row (`tests/LockOrderTest.php`).
      *
      * @param  Builder<Model>  $builder
      * @param  array<string, mixed>  $values
@@ -51,6 +57,9 @@ class SyncableScope implements Scope
         $connection = $builder->getConnection();
 
         return $connection->transaction(function () use ($builder, $values, $model, $connection): int {
+            $counter = app(SequenceCounter::class);
+            $counter->lock($connection);
+
             $ids = (clone $builder)
                 ->reorder()
                 ->orderBy($model->getQualifiedKeyName())
@@ -61,7 +70,7 @@ class SyncableScope implements Scope
                 return 0;
             }
 
-            $sequence = app(SequenceCounter::class)->reserve($connection, $ids->count()) - $ids->count();
+            $sequence = $counter->reserve($connection, $ids->count()) - $ids->count();
 
             foreach ($ids as $id) {
                 $model->newQueryWithoutScopes()

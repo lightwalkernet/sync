@@ -1,11 +1,17 @@
 <?php
 
+use Illuminate\Database\QueryException;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Lightwalker\Sync\Client\SyncClient;
+use Lightwalker\Sync\Events\SyncRecordNotApplied;
 use Lightwalker\Sync\Sync;
 use Lightwalker\Sync\SyncRegistry;
+use Lightwalker\Sync\SyncServiceProvider;
 use Lightwalker\Sync\Tests\Fixtures\Entry;
 use Lightwalker\Sync\Tests\Fixtures\Note;
 
@@ -361,3 +367,147 @@ it('refuses the mark on a type the client only pulls', function (array $definiti
     'global' => [['scope' => 'global']],
     'no fields' => [['fields' => []]],
 ])->throws(InvalidArgumentException::class, 'marks seeding but is pull-only');
+
+// an instance loaded before the row changed under it (Fable's review of 294e45e, fault 2)
+
+it('clears the mark when a person saves through an instance loaded before seeding marked the row', function () {
+    $id = entrySeenByPhoneA();
+
+    onPhoneA(function () use ($id) {
+        $loadedEarlier = Entry::find($id);
+
+        Sync::seeding(fn () => Entry::find($id)->update(['body' => 'From the template']));
+
+        $loadedEarlier->update(['done' => true]);
+    });
+
+    expect(entryOn('client_a', $id))->sync_seeded->toBe(0)->sync_dirty->toBe(1);
+});
+
+it('marks the row unsent when seeding writes through an instance loaded before a returned row landed', function () {
+    $id = (string) Str::uuid();
+
+    $this->onServer(fn () => Entry::create(['id' => $id, 'user_id' => 'user-1', 'title' => 'Logged on the website']));
+
+    $loadedEarlier = onPhoneA(function () use ($id) {
+        Sync::seeding(fn () => Entry::create(['id' => $id, 'title' => 'From the template']));
+
+        return Entry::find($id);
+    });
+
+    pushFromPhoneA();
+
+    expect(entryOn('client_a', $id))->sync_dirty->toBe(0)->sync_seeded->toBe(0);
+
+    onPhoneA(fn () => Sync::seeding(fn () => $loadedEarlier->update(['body' => 'Planned'])));
+
+    expect(entryOn('client_a', $id))->body->toBe('Planned')->sync_dirty->toBe(1)->sync_seeded->toBe(1);
+});
+
+it('marks the row unsent when a person saves through an instance loaded before an acknowledgement landed', function () {
+    $id = (string) Str::uuid();
+
+    $loadedEarlier = onPhoneA(function () use ($id) {
+        Entry::create(['id' => $id, 'title' => 'Typed']);
+
+        return Entry::find($id);
+    });
+
+    pushFromPhoneA();
+
+    expect(entryOn('client_a', $id)->sync_dirty)->toBe(0);
+
+    onPhoneA(fn () => $loadedEarlier->update(['done' => true]));
+
+    expect(entryOn('client_a', $id))->done->toBe(1)->sync_dirty->toBe(1);
+
+    pushFromPhoneA();
+
+    expect(entryOn('server', $id)->done)->toBe(1);
+});
+
+// a returned row the phone's database refuses (Fable's review of 294e45e, fault 1)
+
+it('skips a returned row the phone refuses, keeps the other acknowledgements, goes on to the pull, and offers it again', function () {
+    Event::fake([SyncRecordNotApplied::class]);
+
+    // a real unique index, on the phone's table only
+    DB::connection('client_a')->getSchemaBuilder()->table('entries', fn (Blueprint $table) => $table->unique('body'));
+
+    $returned = (string) Str::uuid();
+    $holder = (string) Str::uuid();
+    $fromWebsite = (string) Str::uuid();
+
+    $this->onServer(function () use ($returned, $fromWebsite) {
+        Entry::create(['id' => $returned, 'user_id' => 'user-1', 'title' => 'Logged on the website', 'body' => 'Planned']);
+        Entry::create(['id' => $fromWebsite, 'user_id' => 'user-1', 'title' => 'Made on the website']);
+    });
+
+    // the phone already holds "Planned" under another id, then seeds the website's row
+    onPhoneA(function () use ($returned, $holder) {
+        Entry::create(['id' => $holder, 'title' => 'Typed', 'body' => 'Planned']);
+        Sync::seeding(fn () => Entry::create(['id' => $returned, 'title' => 'From the template']));
+    });
+
+    $report = onPhoneA(fn () => app(SyncClient::class)->run());
+
+    expect($report)->not->toBeNull()
+        ->and(lastPushAnswer()['records'])->toHaveCount(2)
+        ->and(entryOn('client_a', $holder))->sync_dirty->toBe(0)->sync_seq->toBe(entryOn('server', $holder)->sync_seq)
+        ->and(entryOn('client_a', $returned))
+        ->title->toBe('From the template')
+        ->body->toBeNull()
+        ->sync_dirty->toBe(1)
+        ->sync_seeded->toBe(1)
+        ->sync_seq->toBeNull()
+        ->and(entryOn('client_a', $fromWebsite))->not->toBeNull()
+        ->and(DB::connection('client_a')->transactionLevel())->toBe(0);
+    Event::assertDispatchedTimes(SyncRecordNotApplied::class, 1);
+    Event::assertDispatched(SyncRecordNotApplied::class, fn (SyncRecordNotApplied $event) => $event->type === 'entries'
+        && $event->id === $returned
+        && $event->returned
+        && $event->exception instanceof QueryException);
+
+    onPhoneA(fn () => app(SyncClient::class)->run());
+    onPhoneA(fn () => app(SyncClient::class)->run());
+
+    expect(entryOn('client_a', $returned)->sync_dirty)->toBe(1);
+    Event::assertDispatchedTimes(SyncRecordNotApplied::class, 3);
+});
+
+it('fails the run when a returned row meets a full disk, leaves the phone able to commit, and takes the row on the next run', function () {
+    $file = tempnam(sys_get_temp_dir(), 'sync-full-disk-');
+    config(['database.connections.phone_on_disk' => ['driver' => 'sqlite', 'database' => $file, 'prefix' => '', 'foreign_key_constraints' => true]]);
+
+    try {
+        foreach ([
+            SyncServiceProvider::clientMigrationsPath(),
+            __DIR__.'/Fixtures/migrations',
+            __DIR__.'/Fixtures/seeding-migrations/both',
+            __DIR__.'/Fixtures/seeding-migrations/client',
+        ] as $path) {
+            $this->migratePath('phone_on_disk', $path);
+        }
+
+        $id = (string) Str::uuid();
+        $this->onServer(fn () => Entry::create(['id' => $id, 'user_id' => 'user-1', 'title' => 'Logged on the website', 'body' => str_repeat('A day long enough to fill the disk. ', 2000)]));
+        $this->onClient('phone_on_disk', 'user-1', fn () => Sync::seeding(fn () => Entry::create(['id' => $id, 'title' => 'From the template'])));
+
+        $phone = DB::connection('phone_on_disk');
+        $phone->statement('PRAGMA max_page_count = '.((int) $phone->selectOne('PRAGMA page_count')->page_count + 3));
+
+        expect(fn () => $this->onClient('phone_on_disk', 'user-1', fn () => app(SyncClient::class)->run()))->toThrow(Throwable::class);
+
+        expect($phone->transactionLevel())->toBe(0)
+            ->and(storedRow('phone_on_disk', 'entries', $id))->title->toBe('From the template')->sync_dirty->toBe(1);
+
+        $phone->statement('PRAGMA max_page_count = 1073741823');
+
+        $this->onClient('phone_on_disk', 'user-1', fn () => app(SyncClient::class)->run());
+
+        expect(storedRow('phone_on_disk', 'entries', $id))->title->toBe('Logged on the website')->sync_dirty->toBe(0)->sync_seeded->toBe(0);
+    } finally {
+        DB::purge('phone_on_disk');
+        @unlink($file);
+    }
+});

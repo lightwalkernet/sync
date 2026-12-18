@@ -1,5 +1,6 @@
 <?php
 
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Lightwalker\Sync\Tests\Fixtures\LibraryItem;
 use Lightwalker\Sync\Tests\Fixtures\Note;
@@ -76,3 +77,34 @@ it('never marks pull-only types dirty', function (string $model, array $attribut
     'global scope' => [LibraryItem::class, ['title' => 'Universal']],
     'no fields' => [Profile::class, ['name' => 'Sam']],
 ]);
+
+it('writes nothing for a save with nothing changed, through an instance loaded before an acknowledgement too', function () {
+    $note = Note::create(['title' => 'First']);
+    $loadedEarlier = Note::find($note->id);
+    DB::table('notes')->where('id', $note->id)->update(['sync_dirty' => false]);
+
+    $updates = 0;
+    DB::listen(function ($query) use (&$updates) {
+        $updates += str_starts_with(strtolower($query->sql), 'update') ? 1 : 0;
+    });
+
+    $loadedEarlier->save();
+    $note->refresh()->save();
+    $note->update(['title' => 'First']);
+
+    expect($updates)->toBe(0)
+        ->and(DB::table('notes')->where('id', $note->id)->first())->sync_dirty->toBe(0)->sync_rev->toBe(1);
+});
+
+it('leaves the instance usable after a write that throws', function () {
+    $note = Note::create(['title' => 'First']);
+
+    expect(fn () => $note->update(['title' => null]))->toThrow(QueryException::class);
+
+    $note->title = 'Second';
+    $note->save();
+
+    expect(DB::table('notes')->where('id', $note->id)->first())->title->toBe('Second')->sync_dirty->toBe(1)->sync_rev->toBe(2)
+        ->and($note->sync_rev)->toBe(2)
+        ->and($note->isDirty())->toBeFalse();
+});

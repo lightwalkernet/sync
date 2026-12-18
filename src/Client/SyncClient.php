@@ -222,48 +222,79 @@ class SyncClient
      * Otherwise nothing of it is kept, not even its `sync_seq`: the row changed on the phone
      * since, and the next push asks again from the number the phone last knew.
      *
+     * Each returned row is written in its own savepoint, as a pulled row is. One the local
+     * database refuses with an integrity-constraint error is skipped and announced by
+     * `SyncRecordNotApplied` (`returned`); the other acknowledgements are kept and the run goes on
+     * to the pull. The skipped row keeps everything it had, still unsent, so the next push offers
+     * it again. Any other database error fails the run, with the connection put back to the
+     * transaction level it started at, as a failed pulled page is.
+     *
      * @param  Definition  $definition
      * @param  list<array{id: string, sync_seq: int, row?: array<string, mixed>}>  $acknowledgements
      * @param  array<string, int>  $pushedRevisions
+     *
+     * @throws Throwable the database's own error, after the rollback
      */
     protected function applyAcknowledgements(string $type, array $definition, Model $model, array $acknowledgements, array $pushedRevisions): int
     {
         $connection = $model->getConnection();
         $key = $model->getKeyName();
+        $level = $connection->transactionLevel();
 
-        $taken = $connection->transaction(function () use ($connection, $definition, $model, $key, $acknowledgements, $pushedRevisions): array {
-            $taken = [];
+        try {
+            [$taken, $refused] = $connection->transaction(function () use ($connection, $definition, $model, $key, $acknowledgements, $pushedRevisions): array {
+                $taken = [];
+                $refused = [];
 
-            foreach ($acknowledgements as $acknowledgement) {
-                $row = fn () => $connection->table($model->getTable())->where($key, $acknowledgement['id']);
-                $unchanged = fn () => $row()->where('sync_rev', $pushedRevisions[$acknowledgement['id']] ?? -1);
+                foreach ($acknowledgements as $acknowledgement) {
+                    $row = fn () => $connection->table($model->getTable())->where($key, $acknowledgement['id']);
+                    $unchanged = fn () => $row()->where('sync_rev', $pushedRevisions[$acknowledgement['id']] ?? -1);
 
-                if (! isset($acknowledgement['row'])) {
-                    $row()->update(['sync_seq' => $acknowledgement['sync_seq']]);
-                    $unchanged()->update(['sync_dirty' => false]);
+                    if (! isset($acknowledgement['row'])) {
+                        $row()->update(['sync_seq' => $acknowledgement['sync_seq']]);
+                        $unchanged()->update(['sync_dirty' => false]);
 
-                    continue;
+                        continue;
+                    }
+
+                    $server = Arr::except(Arr::only($acknowledgement['row'], $this->pulledColumns($connection, $model->getTable())), [$key]);
+
+                    try {
+                        $written = $connection->transaction(fn (): int => $unchanged()->update([
+                            ...$server,
+                            'sync_seq' => $acknowledgement['sync_seq'],
+                            'sync_dirty' => false,
+                            ...($definition['seeding'] ? ['sync_seeded' => false] : []),
+                        ]));
+                    } catch (QueryException $exception) {
+                        if (! $this->isIntegrityConstraintError($exception)) {
+                            throw $exception;
+                        }
+
+                        $refused[] = [(string) $acknowledgement['id'], $exception];
+
+                        continue;
+                    }
+
+                    if ($written === 1) {
+                        $taken[] = [...$server, $key => $acknowledgement['id']];
+                    }
                 }
 
-                $server = Arr::except(Arr::only($acknowledgement['row'], $this->pulledColumns($connection, $model->getTable())), [$key]);
+                return [$taken, $refused];
+            });
+        } catch (Throwable $exception) {
+            $connection->rollBack($level);
 
-                $written = $unchanged()->update([
-                    ...$server,
-                    'sync_seq' => $acknowledgement['sync_seq'],
-                    'sync_dirty' => false,
-                    ...($definition['seeding'] ? ['sync_seeded' => false] : []),
-                ]);
-
-                if ($written === 1) {
-                    $taken[] = [...$server, $key => $acknowledgement['id']];
-                }
-            }
-
-            return $taken;
-        });
+            throw $exception;
+        }
 
         foreach ($taken as $row) {
             event(new SyncRecordPulled($type, $model->newFromBuilder($row), ($row[$model->getDeletedAtColumn()] ?? null) !== null));
+        }
+
+        foreach ($refused as [$id, $exception]) {
+            event(new SyncRecordNotApplied($type, $id, $exception, returned: true));
         }
 
         return count($acknowledgements);

@@ -278,13 +278,18 @@ trait Syncable
      * Set the stamped columns on the model, after its other attributes and in the order given, so
      * an update assigns them in that order.
      *
+     * Each one's original is forgotten, so the update always writes it. The instance's original
+     * is what it read, which can be out of date: an acknowledgement, a returned row or seeding may
+     * have written the row since. A stamp equal to that stale original would otherwise be left out
+     * as unchanged, and the row would stay clean, or keep a mark it should lose.
+     *
      * @param  array<string, mixed>  $columns
      * @return array<string, mixed>
      */
     protected function stampSyncColumns(array $columns): array
     {
         foreach ($columns as $column => $value) {
-            unset($this->attributes[$column]);
+            unset($this->attributes[$column], $this->original[$column]);
 
             $this->setAttribute($column, $value);
         }

@@ -1,5 +1,6 @@
 <?php
 
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Lightwalker\Sync\Tests\Fixtures\LibraryItem;
@@ -103,4 +104,18 @@ it('does not stamp query-builder updates', function () {
     expect(storedNote($note))
         ->title->toBe('Raw')
         ->sync_seq->toBe(1);
+});
+
+it('leaves the instance usable after a write that throws', function () {
+    $note = Note::create(['title' => 'First']);
+
+    expect(fn () => $note->update(['title' => null]))->toThrow(QueryException::class);
+
+    $note->title = 'Second';
+    $note->save();
+
+    expect(storedNote($note))->title->toBe('Second')->sync_seq->toBe(2)
+        ->and($note->sync_seq)->toBe(2)
+        ->and($this->currentSequence())->toBe(2)
+        ->and($note->isDirty())->toBeFalse();
 });
